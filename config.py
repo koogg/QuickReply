@@ -7,7 +7,6 @@ MEDIA_IMAGES_SUBDIR = 'images'
 MEDIA_FILES_SUBDIR = 'files'
 MENU_PREVIEW_LENGTH = 45
 LIST_PREVIEW_LENGTH = 45
-MAX_AUTO_BACKUPS = 3
 EDITOR_IMAGE_MAX_WIDTH = 50           # 编辑器内 img 显示宽度（仅用于显示，不写入保存内容）
 PASTE_TEXT_DELAY_MS = 80              # 分段文本粘贴后处理下一项的间隔(ms)
 PASTE_FILE_DELAY_MS = 250             # 文件粘贴后处理下一项的间隔(ms)

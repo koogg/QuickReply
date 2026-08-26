@@ -126,8 +126,8 @@ def get_entry_pinyin_cache(entry):
 
 def invalidate_entry_pinyin_cache(entry):
     """在 entry 内容 / 标签发生变更后调用，使拼音缓存失效。"""
-    if isinstance(entry, dict) and '_pinyin' in entry:
-        del entry['_pinyin']
+    if isinstance(entry, dict):
+        entry.pop('_pinyin', None)
 
 
 def entry_matches(entry, term, *, plain=None):

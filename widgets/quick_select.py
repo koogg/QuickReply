@@ -1,7 +1,6 @@
-import os
 import ctypes
 
-from PyQt6.QtCore import Qt, QTimer, QPoint
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QListWidget,
@@ -9,17 +8,8 @@ from PyQt6.QtWidgets import (
 )
 
 from config import MENU_PREVIEW_LENGTH
-from utils import (
-    PINYIN_AVAILABLE, extract_preview, entry_matches, make_entry_label
-)
+from utils import extract_preview, entry_matches, make_entry_label
 from services.window_activation import get_focused_window
-
-try:
-    import win32gui
-    HAS_WIN32 = True
-except ImportError:
-    HAS_WIN32 = False
-    win32gui = None
 
 
 class QuickSelectPopup(QWidget):

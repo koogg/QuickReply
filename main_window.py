@@ -1,24 +1,19 @@
-import json
 import os
 import sys
 import winreg
 
-from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
     QListWidgetItem, QPushButton, QLabel, QInputDialog,
-    QMessageBox, QSplitter, QSystemTrayIcon, QMenu, QFileDialog,
+    QMessageBox, QSplitter, QSystemTrayIcon, QMenu,
     QLineEdit, QApplication, QAbstractItemView
 )
-from PyQt6.QtGui import QAction, QFont, QMouseEvent
+from PyQt6.QtGui import QAction, QFont
 
-from config import (
-    DATA_FILE, MENU_PREVIEW_LENGTH, LIST_PREVIEW_LENGTH,
-    MEDIA_BASE_DIR,
-)
+from config import LIST_PREVIEW_LENGTH
 from utils import (
-    get_default_icon, PINYIN_AVAILABLE, get_pinyin_variants,
-    extract_preview, entry_matches, make_entry_label,
+    get_default_icon, extract_preview, entry_matches, make_entry_label,
     invalidate_entry_pinyin_cache, logger
 )
 from listeners.hotkey_listener import HotKeyListenerThread
@@ -134,7 +129,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         right_layout.addWidget(self.search_edit)
 
         self.entry_list = QListWidget()
-        self.entry_list.currentRowChanged.connect(self.on_entry_selected)
         self.entry_list.itemDoubleClicked.connect(self.edit_entry)
         self.entry_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.entry_list.setDragEnabled(True)
@@ -396,38 +390,25 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def refresh_entry_list(self, filter_text=''):
         self.entry_list.blockSignals(True)
         self.entry_list.clear()
-        if filter_text:
-            for group in self.group_order:
-                if group not in self.data:
+        current_group = self.get_current_group()
+        groups = self.group_order if filter_text else [current_group]
+        for group in groups:
+            if group not in self.data:
+                continue
+            for i, entry in enumerate(self.data[group]):
+                html = entry.get('html_content', '')
+                preview = extract_preview(html, LIST_PREVIEW_LENGTH)
+                if not entry_matches(entry, filter_text, plain=preview):
                     continue
-                for i, entry in enumerate(self.data[group]):
-                    preview = extract_preview(entry.get('html_content', ''),
-                                             LIST_PREVIEW_LENGTH)
-                    if not entry_matches(entry, filter_text, plain=preview):
-                        continue
-                    tags = entry.get('tags', [])
-                    item = QListWidgetItem(make_entry_label(preview, group, tags,
-                                                            show_group=True))
-                    item.setData(Qt.ItemDataRole.UserRole, i)
-                    item.setData(self.ENTRY_GROUP_ROLE, group)
-                    item.setToolTip(entry.get('html_content', ''))
-                    self.entry_list.addItem(item)
-        else:
-            group = self.get_current_group()
-            if group and group in self.data:
-                for i, entry in enumerate(self.data[group]):
-                    html = entry.get('html_content', '')
-                    tags = entry.get('tags', [])
-                    preview = extract_preview(html, LIST_PREVIEW_LENGTH)
-                    item = QListWidgetItem(make_entry_label(preview, '', tags))
-                    item.setData(Qt.ItemDataRole.UserRole, i)
-                    item.setData(self.ENTRY_GROUP_ROLE, group)
-                    item.setToolTip(html)
-                    self.entry_list.addItem(item)
+                item = QListWidgetItem(make_entry_label(
+                    preview, group, entry.get('tags', []),
+                    show_group=bool(filter_text),
+                ))
+                item.setData(Qt.ItemDataRole.UserRole, i)
+                item.setData(self.ENTRY_GROUP_ROLE, group)
+                item.setToolTip(html)
+                self.entry_list.addItem(item)
         self.entry_list.blockSignals(False)
-
-    def on_entry_selected(self):
-        pass
 
     def _on_search_text_changed(self, text):
         self.refresh_entry_list(text.strip().lower())

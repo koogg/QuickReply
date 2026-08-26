@@ -4,19 +4,18 @@ import ctypes as _ctypes
 import time
 
 from PyQt6.QtCore import QTimer, QMimeData, QUrl
-from PyQt6.QtGui import QAction, QTextDocumentFragment
+from PyQt6.QtGui import QTextDocumentFragment
 from PyQt6.QtWidgets import QApplication
 
 from config import (
     MEDIA_BASE_DIR, PASTE_FILE_DELAY_MS, PASTE_TEXT_DELAY_MS,
-    MENU_PREVIEW_LENGTH,
 )
 from services.media_paths import resolve_media_path
 from services.window_activation import (
     activate_window, is_target_foreground, send_ctrl_v,
     target_focus_restored,
 )
-from utils import extract_preview, logger
+from utils import logger
 
 
 WM_PASTE = 0x0302
@@ -34,18 +33,6 @@ class PasteControllerMixin:
     通过 self 访问主窗口的目标句柄和有序粘贴队列，
     由 KefuHelperApp 继承混入。
     """
-
-    def _create_huashu_action(self, entry, index, parent_menu, show_group=False, group_name=''):
-        preview = extract_preview(entry.get('html_content', ''), MENU_PREVIEW_LENGTH)
-        tags = entry.get('tags', [])
-        label = preview
-        if show_group and group_name:
-            label = f'[{group_name}] {preview}'
-        if tags:
-            label += f'  #{", ".join(tags)}'
-        action = QAction(label, parent_menu)
-        action.setToolTip(entry.get('html_content', ''))
-        return action
 
     def _do_paste_text(self, html_content, target_hwnd=None,
                        target_focus_hwnd=None):
@@ -203,9 +190,3 @@ class PasteControllerMixin:
                 _ctypes.windll.user32.PostMessageW(hwnd, WM_PASTE, 0, 0)
         except Exception as e:
             logger.error('WM_PASTE也失败: %s', e)
-
-    def handle_huashu_menu_selection_from_action(self, action):
-        html = action.toolTip()
-        if not html:
-            return
-        self._do_paste_text(html)

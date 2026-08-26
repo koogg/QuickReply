@@ -1,11 +1,13 @@
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox, QFormLayout,
     QPushButton, QTimeEdit
 )
-from PyQt6.QtGui import QFont
-
+from config import (
+    SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
+    SETTINGS_DOCK_WIDTH_MIN,
+)
 from widgets.hotkey_edit import HotkeyLineEdit
 
 
@@ -60,7 +62,6 @@ class BackupSection(QGroupBox):
 
         row_time = QHBoxLayout()
         row_time.addWidget(QLabel('备份时间:'))
-        from PyQt6.QtCore import QTime
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat('HH:mm')
         t = settings.get('backup_time', '12:00')
@@ -156,8 +157,12 @@ class SettingsDialog(QDialog):
         self.dock_width_label = QLabel('侧边宽度:')
         pos_width_row.addWidget(self.dock_width_label)
         self.dock_width_spin = QSpinBox()
-        self.dock_width_spin.setRange(120, 600)
-        self.dock_width_spin.setValue(self.settings.get('dock_width', 260))
+        self.dock_width_spin.setRange(
+            SETTINGS_DOCK_WIDTH_MIN, SETTINGS_DOCK_WIDTH_MAX
+        )
+        self.dock_width_spin.setValue(self.settings.get(
+            'dock_width', SETTINGS_DOCK_WIDTH_DEFAULT
+        ))
         self.dock_width_spin.setSuffix(' px')
         pos_width_row.addWidget(self.dock_width_spin)
         pos_width_row.addStretch()
@@ -209,7 +214,7 @@ class SettingsDialog(QDialog):
         button_box = QDialogButtonBox()
         button_box.addButton('确定', QDialogButtonBox.ButtonRole.AcceptRole)
         button_box.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
-        button_box.accepted.connect(self._validate_and_accept)
+        button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
@@ -241,10 +246,6 @@ class SettingsDialog(QDialog):
         self.key_widget.setVisible(trigger_type == '自定义热键')
         self.double_key_widget.setVisible(trigger_type == '双击按键')
         self.mouse_info.setVisible(trigger_type == '鼠标中键')
-
-    def _validate_and_accept(self):
-        # 热键留空时靠 placeholder 提示，不强制拦截
-        self.accept()
 
     def get_settings(self):
         dk_map = {'左Ctrl': '<ctrl>', '右Ctrl': '<ctrl_r>', '左Alt': '<alt>',

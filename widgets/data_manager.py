@@ -18,16 +18,9 @@ from services.media_paths import resolve_media_path
 from utils import logger
 
 
-def _ensure_dir(filepath):
-    """确保传入文件路径所在目录存在。"""
-    d = os.path.dirname(filepath)
-    if d and not os.path.exists(d):
-        os.makedirs(d, exist_ok=True)
-
-
 def ensure_directory(path):
     """确保目录存在。"""
-    if path and not os.path.exists(path):
+    if path:
         os.makedirs(path, exist_ok=True)
 
 
@@ -61,8 +54,7 @@ class DataManagerMixin:
             self.settings = {}
         for entries in self.data.values():
             for entry in entries:
-                if isinstance(entry, dict) and '_pinyin' in entry:
-                    del entry['_pinyin']
+                entry.pop('_pinyin', None)
         self.refresh_group_list()
 
     @staticmethod
@@ -80,7 +72,7 @@ class DataManagerMixin:
             )
             return False
 
-        _ensure_dir(DATA_FILE)
+        ensure_directory(os.path.dirname(DATA_FILE))
         try:
             document = build_document(self.data, self.group_order, self.settings)
             atomic_write_json(DATA_FILE, document)

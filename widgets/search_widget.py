@@ -1,10 +1,15 @@
 from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
-from PyQt6.QtGui import QCursor, QMouseEvent
+from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
+    QWidget, QVBoxLayout, QLineEdit, QMenu,
     QListWidget, QListWidgetItem, QApplication
 )
 
+from config import (
+    MENU_PREVIEW_LENGTH, SETTINGS_DOCK_SAVE_DELAY_MS,
+    SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
+    SETTINGS_DOCK_WIDTH_MIN,
+)
 from utils import extract_preview, entry_matches, make_entry_label
 from services.window_filters import is_shell_surface_window
 from services.window_activation import get_focused_window
@@ -59,7 +64,7 @@ class FloatingSearchWidget(QWidget):
 
         self._dock_save_timer = QTimer(self)
         self._dock_save_timer.setSingleShot(True)
-        self._dock_save_timer.setInterval(300)
+        self._dock_save_timer.setInterval(SETTINGS_DOCK_SAVE_DELAY_MS)
         self._dock_save_timer.timeout.connect(self._flush_dock_width)
         self._dirty_dock_width = None
 
@@ -117,7 +122,10 @@ class FloatingSearchWidget(QWidget):
     def _rebuild_layout(self):
         is_right = self._orientation == '右侧'
         if is_right:
-            dock_width = self.parent_app.settings.get('dock_width', 220) if self.parent_app else 220
+            dock_width = (
+                self.parent_app.settings.get('dock_width', SETTINGS_DOCK_WIDTH_DEFAULT)
+                if self.parent_app else SETTINGS_DOCK_WIDTH_DEFAULT
+            )
             self.setMinimumWidth(dock_width)
             self.setMaximumWidth(dock_width)
             self.resize(dock_width, max(200, self.height()))
@@ -145,7 +153,10 @@ class FloatingSearchWidget(QWidget):
             self._enforce_right_width()
 
     def _enforce_right_width(self):
-        target = self.parent_app.settings.get('dock_width', 220) if self.parent_app else 220
+        target = (
+            self.parent_app.settings.get('dock_width', SETTINGS_DOCK_WIDTH_DEFAULT)
+            if self.parent_app else SETTINGS_DOCK_WIDTH_DEFAULT
+        )
         if self.width() != target:
             self.setMinimumWidth(target)
             self.setMaximumWidth(target)
@@ -287,12 +298,15 @@ class FloatingSearchWidget(QWidget):
                 continue
             for i, entry in enumerate(self.parent_app.data[group_name]):
                 plain_text_raw = extract_preview(entry.get('html_content', ''), 100000)
-                if not entry_matches(self.parent_app.data[group_name][i],
-                                     self.pending_search_text, plain=plain_text_raw):
+                if not entry_matches(entry, self.pending_search_text,
+                                     plain=plain_text_raw):
                     continue
                 tags_list = entry.get('tags', [])
+                preview = plain_text_raw[:MENU_PREVIEW_LENGTH]
+                if len(plain_text_raw) > MENU_PREVIEW_LENGTH:
+                    preview += '...'
                 results.append({'group': group_name, 'index': i, 'data': entry,
-                                'plain': plain_text_raw, 'tags': tags_list})
+                                'preview': preview, 'tags': tags_list})
         return results
 
     def _refresh_result_list(self):
@@ -300,11 +314,9 @@ class FloatingSearchWidget(QWidget):
         self.result_list.blockSignals(True)
         self.result_list.clear()
         for r in results[:30]:
-            plain = r['plain'].replace('\n', ' ').replace('\r', '')
-            if len(plain) > 45:
-                plain = plain[:45] + '...'
             item = QListWidgetItem(
-                make_entry_label(plain, r['group'], r['tags'], show_group=True))
+                make_entry_label(r['preview'], r['group'], r['tags'],
+                                 show_group=True))
             item.setData(Qt.ItemDataRole.UserRole, r['index'])
             item.setData(Qt.ItemDataRole.UserRole + 1, r['group'])
             item.setToolTip(r['data'].get('html_content', ''))
@@ -328,13 +340,10 @@ class FloatingSearchWidget(QWidget):
             QMenu::item:selected { background-color: #0078D7; color: white; }
         """)
         for r in results[:15]:
-            plain = r['plain'].replace('\n', ' ').replace('\r', '')
-            if len(plain) > 45:
-                plain = plain[:45] + '...'
             action = self.results_menu.addAction(
-                make_entry_label(plain, r['group'], r['tags'], show_group=True))
+                make_entry_label(r['preview'], r['group'], r['tags'],
+                                 show_group=True))
             action.setToolTip(r['data'].get('html_content', ''))
-            action.setData({'group': r['group'], 'index': r['index']})
             action.triggered.connect(self._on_menu_selected)
         global_pos = self.mapToGlobal(QPoint(0, 0))
         menu_height = self.results_menu.sizeHint().height()
@@ -366,19 +375,17 @@ class FloatingSearchWidget(QWidget):
     def _on_menu_selected(self):
         action = self.sender()
         if action:
-            data = action.data()
-            if data:
-                html = action.toolTip()
-                if html and self.last_tracked_hwnd:
-                    self.parent_app._do_paste_text(
-                        html,
-                        target_hwnd=self.last_tracked_hwnd,
-                        target_focus_hwnd=self.last_tracked_focus_hwnd,
-                    )
-                self.search_edit.clear()
-                if self.results_menu:
-                    self.results_menu.close()
-                self.search_edit.setFocus()
+            html = action.toolTip()
+            if html and self.last_tracked_hwnd:
+                self.parent_app._do_paste_text(
+                    html,
+                    target_hwnd=self.last_tracked_hwnd,
+                    target_focus_hwnd=self.last_tracked_focus_hwnd,
+                )
+            self.search_edit.clear()
+            if self.results_menu:
+                self.results_menu.close()
+            self.search_edit.setFocus()
 
     def _send_item(self, item):
         idx = item.data(Qt.ItemDataRole.UserRole)
@@ -419,7 +426,7 @@ class FloatingSearchWidget(QWidget):
         if self._resizing:
             dx = event.globalPosition().toPoint().x() - self._resize_start_x
             new_w = self._resize_start_w - dx
-            if 120 <= new_w <= 600:
+            if SETTINGS_DOCK_WIDTH_MIN <= new_w <= SETTINGS_DOCK_WIDTH_MAX:
                 self.setMinimumWidth(new_w)
                 self.setMaximumWidth(new_w)
                 self.resize(new_w, self.height())
