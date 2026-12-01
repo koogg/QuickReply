@@ -12,8 +12,7 @@ from config import (
 )
 from services.media_paths import resolve_media_path
 from services.window_activation import (
-    activate_window, is_target_foreground, send_ctrl_v,
-    target_focus_restored,
+    activate_window, send_ctrl_v, target_focus_restored,
 )
 from utils import logger
 
@@ -34,14 +33,16 @@ class PasteControllerMixin:
     由 KefuHelperApp 继承混入。
     """
 
-    def _do_paste_text(self, html_content, target_hwnd=None,
-                       target_focus_hwnd=None):
+    def _do_paste_text(self, html_content, target_hwnd=None, target_focus_hwnd=None):
         sequence_id = getattr(self, '_paste_sequence_id', 0) + 1
         self._paste_sequence_id = sequence_id
+        if not target_hwnd:
+            self._finish_paste()
+            logger.warning('未获取目标窗口，已取消粘贴')
+            return
         self._paste_target_hwnd = target_hwnd
         self._paste_target_focus_hwnd = target_focus_hwnd
-        self._paste_operations = self._build_paste_operations(html_content)
-        self._paste_operation_index = 0
+        self._paste_operations = iter(self._build_paste_operations(html_content))
         self._run_next_paste_operation(sequence_id)
 
     def _build_paste_operations(self, html_content):
@@ -75,18 +76,13 @@ class PasteControllerMixin:
         operations.append(('html', fragment.toHtml(), plain))
 
     def _run_next_paste_operation(self, sequence_id):
-        if sequence_id != getattr(self, '_paste_sequence_id', None):
+        if sequence_id != self._paste_sequence_id:
             return
-        operations = getattr(self, '_paste_operations', [])
-        index = getattr(self, '_paste_operation_index', 0)
-        if index >= len(operations):
-            self._paste_target_hwnd = None
-            self._paste_target_focus_hwnd = None
-            self._paste_operations = []
+        operation = next(self._paste_operations, None)
+        if operation is None:
+            self._finish_paste()
             return
 
-        operation = operations[index]
-        self._paste_operation_index = index + 1
         mime = QMimeData()
         if operation[0] == 'file':
             mime.setUrls([QUrl.fromLocalFile(operation[1])])
@@ -102,26 +98,20 @@ class PasteControllerMixin:
         )
 
     def _paste_current_operation(self, sequence_id, next_delay):
-        if sequence_id != getattr(self, '_paste_sequence_id', None):
+        if sequence_id != self._paste_sequence_id:
             return
-        self._paste_ctrl_v()
+        if not self._paste_ctrl_v():
+            self._finish_paste()
+            return
         QTimer.singleShot(
             next_delay,
             lambda: self._run_next_paste_operation(sequence_id),
         )
 
-    def _collect_attachment_paths(self, html_content):
-        abs_base = os.path.abspath(MEDIA_BASE_DIR)
-        paths = []
-        seen = set()
-        for match in ATTACHMENT_LINK_RE.finditer(html_content):
-            full = resolve_media_path(
-                abs_base, match.group('path'), must_exist=True
-            )
-            if full and full not in seen:
-                seen.add(full)
-                paths.append(full)
-        return paths
+    def _finish_paste(self):
+        self._paste_target_hwnd = None
+        self._paste_target_focus_hwnd = None
+        self._paste_operations = iter(())
 
     def _convert_html_for_paste(self, html_content):
         abs_base = os.path.abspath(MEDIA_BASE_DIR)
@@ -140,53 +130,32 @@ class PasteControllerMixin:
 
     def _paste_ctrl_v(self):
         hwnd = self._paste_target_hwnd
-        focus_hwnd = getattr(self, '_paste_target_focus_hwnd', None)
+        focus_hwnd = self._paste_target_focus_hwnd
         try:
             import win32gui
-            if hwnd:
-                activate_window(
-                    hwnd,
-                    win32gui,
-                    _ctypes.windll.user32,
-                    _ctypes.windll.kernel32,
-                    focus_hwnd=focus_hwnd,
-                )
-                started_at = time.monotonic()
-                not_before = started_at + 0.08
-                deadline = started_at + 0.35
-                retried = False
-                while time.monotonic() < deadline:
-                    focus_ready = target_focus_restored(
-                        hwnd, focus_hwnd, win32gui, _ctypes.windll.user32
-                    )
-                    # Chromium 类窗口即使已报告焦点成功，也需要短暂时间
-                    # 处理激活消息；过早 SendInput 会被第一次点击吞掉。
-                    if focus_ready and time.monotonic() >= not_before:
-                        break
-                    if not retried and time.monotonic() >= deadline - 0.2:
-                        activate_window(
-                            hwnd,
-                            win32gui,
-                            _ctypes.windll.user32,
-                            _ctypes.windll.kernel32,
-                            focus_hwnd=focus_hwnd,
-                        )
-                        retried = True
-                    time.sleep(0.025)
-                if not is_target_foreground(hwnd, win32gui):
-                    logger.warning('目标窗口激活失败，已取消本次粘贴: hwnd=%s', hwnd)
-                    self._try_wm_paste(hwnd)
-                    return
-            time.sleep(0.02)
-            if not send_ctrl_v(_ctypes.windll.user32):
-                raise RuntimeError('SendInput 未能发送完整 Ctrl+V 键序列')
-        except Exception as e:
-            logger.error('Ctrl+V失败(键盘): %s', e)
-            self._try_wm_paste(hwnd)
+            user32 = _ctypes.windll.user32
+            kernel32 = _ctypes.windll.kernel32
+            activate_window(hwnd, win32gui, user32, kernel32, focus_hwnd)
+            started_at = time.monotonic()
+            # Chromium 类窗口需要时间处理激活消息。
+            time.sleep(0.10)
+            retried = False
+            while not target_focus_restored(hwnd, focus_hwnd, win32gui, user32):
+                elapsed = time.monotonic() - started_at
+                if elapsed >= 0.35:
+                    logger.warning('目标输入焦点恢复超时，已取消粘贴: hwnd=%s', hwnd)
+                    return False
+                if not retried and elapsed >= 0.15:
+                    activate_window(hwnd, win32gui, user32, kernel32, focus_hwnd)
+                    retried = True
+                time.sleep(0.025)
 
-    def _try_wm_paste(self, hwnd):
-        try:
-            if hwnd:
-                _ctypes.windll.user32.PostMessageW(hwnd, WM_PASTE, 0, 0)
+            if send_ctrl_v(user32):
+                return True
+            if focus_hwnd and target_focus_restored(hwnd, focus_hwnd, win32gui, user32):
+                win32gui.PostMessage(focus_hwnd, WM_PASTE, 0, 0)
+                return True
+            logger.warning('Ctrl+V 发送失败，已取消粘贴: hwnd=%s', hwnd)
         except Exception as e:
-            logger.error('WM_PASTE也失败: %s', e)
+            logger.error('粘贴失败: %s', e)
+        return False

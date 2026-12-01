@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 )
 
 from config import MENU_PREVIEW_LENGTH
-from utils import extract_preview, entry_matches, make_entry_label
+from utils import extract_preview, truncate_preview, entry_matches, make_entry_label
 from services.window_activation import get_focused_window
 
 
@@ -163,15 +163,14 @@ class QuickSelectPopup(QWidget):
             if group not in self.parent_app.data:
                 continue
             for i, entry in enumerate(self.parent_app.data[group]):
-                plain = extract_preview(
-                    entry.get('html_content', ''), MENU_PREVIEW_LENGTH
-                )
+                plain = extract_preview(entry.get('html_content', ''))
                 if not entry_matches(entry, filter_text, plain=plain):
                     continue
                 tags = entry.get('tags', [])
                 li = QListWidgetItem(
                     make_entry_label(
-                        plain, group, tags, show_group=bool(filter_text)
+                        truncate_preview(plain, MENU_PREVIEW_LENGTH),
+                        group, tags, show_group=bool(filter_text)
                     )
                 )
                 li.setData(Qt.ItemDataRole.UserRole, i)

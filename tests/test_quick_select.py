@@ -1,0 +1,87 @@
+from widgets.quick_select import QuickSelectPopup
+
+
+class FakeParent:
+    group_order = ['默认组']
+    data = {
+        '默认组': [
+            {'html_content': '<p>单击发送</p>', 'tags': []},
+        ],
+    }
+
+    def __init__(self):
+        self.paste_calls = []
+
+    def _do_paste_text(self, html, **kwargs):
+        self.paste_calls.append((html, kwargs))
+
+
+def test_single_click_defers_one_paste_with_original_focus(qapp):
+    parent = FakeParent()
+    popup = QuickSelectPopup(parent)
+    popup.target_hwnd = 20
+    popup.target_focus_hwnd = 21
+
+    popup._send_entry(popup.entry_list.item(0))
+
+    assert parent.paste_calls == []
+    qapp.processEvents()
+    assert parent.paste_calls == [
+        (
+            '<p>单击发送</p>',
+            {'target_hwnd': 20, 'target_focus_hwnd': 21},
+        )
+    ]
+
+
+def test_quick_select_splitter_keeps_both_panels_and_uses_main_background(qapp):
+    popup = QuickSelectPopup(FakeParent())
+    popup.show()
+    qapp.processEvents()
+
+    assert popup.main_splitter.childrenCollapsible() is False
+    assert popup.left_panel.minimumWidth() == 100
+    assert popup.right_panel.minimumWidth() == 220
+
+    popup.main_splitter.setSizes([0, 10_000])
+    qapp.processEvents()
+    assert popup.main_splitter.sizes()[0] >= 100
+
+    popup.main_splitter.setSizes([10_000, 0])
+    qapp.processEvents()
+    assert popup.main_splitter.sizes()[1] >= 220
+    assert 'rgb(232, 242, 252)' in popup.styleSheet()
+
+    popup.close()
+    popup.deleteLater()
+    qapp.processEvents()
+
+
+def test_quick_select_searches_all_groups_and_sends_result_group(qapp):
+    class MultiGroupParent(FakeParent):
+        group_order = ['售前', '售后']
+        data = {
+            '售前': [
+                {'html_content': '<p>产品价格</p>', 'tags': ['报价']},
+            ],
+            '售后': [
+                {'html_content': '<p>退款进度</p>', 'tags': ['退款']},
+            ],
+        }
+
+    parent = MultiGroupParent()
+    popup = QuickSelectPopup(parent)
+    popup.target_hwnd = 20
+    popup.target_focus_hwnd = 21
+
+    popup.search_edit.setText('退款')
+    qapp.processEvents()
+
+    assert popup.entry_list.count() == 1
+    result = popup.entry_list.item(0)
+    assert result.data(popup.ENTRY_GROUP_ROLE) == '售后'
+    assert '[售后]' in result.text()
+
+    popup._send_entry(result)
+    qapp.processEvents()
+    assert parent.paste_calls[0][0] == '<p>退款进度</p>'

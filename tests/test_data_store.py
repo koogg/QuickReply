@@ -1,0 +1,437 @@
+import json
+import os
+
+import pytest
+
+from services.data_store import (
+    CURRENT_SCHEMA_VERSION,
+    DataValidationError,
+    IMPORT_CONFLICT_APPEND,
+    IMPORT_CONFLICT_REPLACE,
+    atomic_write_json,
+    build_document,
+    load_json_document,
+    merge_imported_groups,
+    migrate_document,
+    rotate_backups,
+)
+from widgets import data_manager
+
+
+def legacy_document():
+    return {
+        'data': {
+            '常用话术': [
+                {
+                    'html_content': '<p>您好</p>',
+                    'tags': ['问候'],
+                }
+            ]
+        },
+        'group_order': ['常用话术'],
+        'settings': {'dock_enabled': False},
+    }
+
+
+def test_legacy_document_migrates_without_changing_existing_fields():
+    legacy = legacy_document()
+
+    migrated = migrate_document(legacy)
+
+    assert migrated['schema_version'] == CURRENT_SCHEMA_VERSION
+    assert migrated['data'] == legacy['data']
+    assert migrated['group_order'] == legacy['group_order']
+    assert migrated['settings'] == legacy['settings']
+    assert 'schema_version' not in legacy
+
+
+def test_legacy_document_keeps_previous_missing_field_defaults():
+    migrated = migrate_document({'data': {}})
+
+    assert migrated == {
+        'schema_version': CURRENT_SCHEMA_VERSION,
+        'data': {},
+        'group_order': [],
+        'settings': {},
+    }
+
+
+@pytest.mark.parametrize(
+    ('backup_time', 'backup_keep', 'expected_time', 'expected_keep'),
+    [
+        ('0:00', 1, '00:00', 1),
+        ('23:59', '100', '23:59', 100),
+        ('25:00', 'invalid', '12:00', 10),
+        ('12:60', 1000, '12:00', 100),
+        (None, 0, '12:00', 1),
+    ],
+)
+def test_backup_settings_loaded_with_safe_values(
+        tmp_path, monkeypatch, backup_time, backup_keep, expected_time, expected_keep):
+    target = tmp_path / 'Date.json'
+    target.write_text(json.dumps({'settings': {
+        'backup_enabled': True,
+        'backup_time': backup_time,
+        'backup_keep': backup_keep,
+        'other_setting': '保留',
+    }}), encoding='utf-8')
+    monkeypatch.setattr(data_manager, 'DATA_FILE', str(target))
+    manager = data_manager.DataManagerMixin()
+    manager.refresh_group_list = lambda: None
+    original = target.read_bytes()
+
+    manager.load_data()
+    next_backup = manager._compute_next_backup_time()
+
+    assert next_backup.strftime('%H:%M') == expected_time
+    assert manager.settings['backup_keep'] == expected_keep
+    assert manager.settings['other_setting'] == '保留'
+    assert target.read_bytes() == original
+
+
+def test_future_schema_is_rejected():
+    document = legacy_document()
+    document['schema_version'] = CURRENT_SCHEMA_VERSION + 1
+
+    with pytest.raises(DataValidationError, match='高于当前程序支持'):
+        migrate_document(document)
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        ('data', []),
+        ('group_order', {}),
+        ('settings', []),
+    ],
+)
+def test_invalid_top_level_shapes_are_rejected(field, value):
+    document = {
+        'schema_version': CURRENT_SCHEMA_VERSION,
+        'data': {},
+        'group_order': [],
+        'settings': {},
+    }
+    document[field] = value
+
+    with pytest.raises(DataValidationError):
+        migrate_document(document)
+
+
+def test_build_document_strips_runtime_pinyin_cache():
+    document = build_document(
+        {
+            '常用话术': [
+                {
+                    'html_content': '<p>您好</p>',
+                    'tags': [],
+                    '_pinyin': {'sp': 'nh'},
+                }
+            ]
+        },
+        ['常用话术'],
+        {},
+    )
+
+    assert document['schema_version'] == CURRENT_SCHEMA_VERSION
+    assert '_pinyin' not in document['data']['常用话术'][0]
+
+
+def test_atomic_write_round_trip_and_no_temp_file(tmp_path):
+    target = tmp_path / 'Date.json'
+    document = build_document(legacy_document()['data'], ['常用话术'], {})
+
+    atomic_write_json(target, document)
+
+    assert load_json_document(target) == document
+    assert list(tmp_path.glob('.Date.json.*.tmp')) == []
+
+
+def test_atomic_write_failure_preserves_original_file(tmp_path):
+    target = tmp_path / 'Date.json'
+    target.write_text('original', encoding='utf-8')
+    document = {
+        'schema_version': CURRENT_SCHEMA_VERSION,
+        'data': {},
+        'group_order': [],
+        'settings': {'not_json_serializable': {1, 2}},
+    }
+
+    with pytest.raises(TypeError):
+        atomic_write_json(target, document)
+
+    assert target.read_text(encoding='utf-8') == 'original'
+    assert list(tmp_path.glob('.Date.json.*.tmp')) == []
+
+
+def test_data_manager_load_and_save_integrates_schema_and_atomic_writer(
+        tmp_path, monkeypatch):
+    target = tmp_path / 'Date.json'
+    target.write_text(
+        json.dumps(legacy_document(), ensure_ascii=False),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(data_manager, 'DATA_FILE', str(target))
+
+    class DummyManager(data_manager.DataManagerMixin):
+        def refresh_group_list(self):
+            self.refreshed = True
+
+    manager = DummyManager()
+    manager.load_data()
+    manager.data['常用话术'][0]['_pinyin'] = {'sp': 'nh'}
+
+    assert manager.refreshed is True
+    assert manager.save_data() is True
+
+    saved = json.loads(target.read_text(encoding='utf-8'))
+    assert saved['schema_version'] == CURRENT_SCHEMA_VERSION
+    assert saved['data'] == legacy_document()['data']
+
+
+def test_rotate_backups_keeps_newest_files_and_ignores_other_names(tmp_path):
+    created = []
+    for index in range(4):
+        path = tmp_path / f'Date_backup_2026080{index}_120000.json'
+        path.write_text(str(index), encoding='utf-8')
+        os.utime(path, (100 + index, 100 + index))
+        created.append(path)
+    unrelated = tmp_path / 'manual.json'
+    unrelated.write_text('keep', encoding='utf-8')
+
+    removed = rotate_backups(tmp_path, keep=2)
+
+    assert set(map(os.path.abspath, removed)) == {
+        os.path.abspath(created[0]),
+        os.path.abspath(created[1]),
+    }
+    assert not created[0].exists()
+    assert not created[1].exists()
+    assert created[2].exists()
+    assert created[3].exists()
+    assert unrelated.exists()
+
+
+def test_rotate_backups_never_removes_all_backups(tmp_path):
+    backup = tmp_path / 'Date_backup_20260806_120000.json'
+    backup.write_text('data', encoding='utf-8')
+
+    rotate_backups(tmp_path, keep=0)
+
+    assert backup.exists()
+
+
+def test_build_document_rejects_invalid_group_order_type():
+    with pytest.raises(DataValidationError, match='group_order'):
+        build_document({}, 'not-a-list', {})
+
+
+def test_failed_load_blocks_later_save_from_overwriting_source(
+        tmp_path, monkeypatch):
+    target = tmp_path / 'Date.json'
+    target.write_text('{broken json', encoding='utf-8')
+    original = target.read_text(encoding='utf-8')
+    warnings = []
+    monkeypatch.setattr(data_manager, 'DATA_FILE', str(target))
+    monkeypatch.setattr(
+        data_manager.QMessageBox,
+        'warning',
+        lambda *args: warnings.append(args),
+    )
+
+    class DummyManager(data_manager.DataManagerMixin):
+        def refresh_group_list(self):
+            pass
+
+    manager = DummyManager()
+    manager.load_data()
+    manager.data = {'新分组': []}
+    manager.group_order = ['新分组']
+
+    assert manager._data_write_blocked is True
+    assert manager.save_data() is False
+    assert target.read_text(encoding='utf-8') == original
+    assert len(warnings) == 2
+
+
+def test_failed_load_blocks_media_cleanup(tmp_path, monkeypatch):
+    target = tmp_path / 'Date.json'
+    target.write_text('{broken json', encoding='utf-8')
+    media = tmp_path / 'media_files' / 'files' / 'attachment.txt'
+    media.parent.mkdir(parents=True)
+    media.write_text('attachment', encoding='utf-8')
+    trash = tmp_path / 'media_trash'
+    monkeypatch.setattr(data_manager, 'DATA_FILE', str(target))
+    monkeypatch.setattr(data_manager, 'MEDIA_BASE_DIR', str(media.parents[1]))
+    monkeypatch.setattr(data_manager, 'TRASH_DIR', str(trash))
+    monkeypatch.setattr(data_manager.QMessageBox, 'warning', lambda *_: None)
+    monkeypatch.setattr(
+        data_manager.QMessageBox, 'question',
+        lambda *_: pytest.fail('加载失败时不应继续请求清理'),
+    )
+    manager = data_manager.DataManagerMixin()
+    manager.refresh_group_list = lambda: None
+
+    manager.load_data()
+    manager._clean_unused_files()
+
+    assert media.read_text(encoding='utf-8') == 'attachment'
+    assert not trash.exists()
+
+
+def test_import_merge_adds_different_groups_without_conflict_prompt():
+    data, order, conflicts = merge_imported_groups(
+        {'现有分组': [{'html_content': '<p>原内容</p>', 'tags': []}]},
+        ['现有分组'],
+        {'新分组': [{'html_content': '<p>新内容</p>', 'tags': []}]},
+        ['新分组'],
+    )
+
+    assert conflicts == []
+    assert order == ['现有分组', '新分组']
+    assert list(data) == ['现有分组', '新分组']
+
+
+def test_import_merge_replaces_same_name_and_keeps_other_groups():
+    imported_entry = {'html_content': '<p>导入内容</p>', 'tags': ['新']}
+
+    data, order, conflicts = merge_imported_groups(
+        {
+            '同名分组': [{'html_content': '<p>原内容</p>', 'tags': []}],
+            '保留分组': [],
+        },
+        ['同名分组', '保留分组'],
+        {'同名分组': [imported_entry], '新增分组': []},
+        ['同名分组', '新增分组'],
+        IMPORT_CONFLICT_REPLACE,
+    )
+
+    assert conflicts == ['同名分组']
+    assert data['同名分组'] == [imported_entry]
+    assert data['保留分组'] == []
+    assert order == ['同名分组', '保留分组', '新增分组']
+
+
+def test_import_merge_appends_same_name_in_original_order():
+    original = {'html_content': '<p>原内容</p>', 'tags': []}
+    imported = {'html_content': '<p>追加内容</p>', 'tags': []}
+
+    data, order, conflicts = merge_imported_groups(
+        {'同名分组': [original]},
+        ['同名分组'],
+        {'同名分组': [imported]},
+        ['同名分组'],
+        IMPORT_CONFLICT_APPEND,
+    )
+
+    assert conflicts == ['同名分组']
+    assert data['同名分组'] == [original, imported]
+    assert order == ['同名分组']
+
+
+def test_import_cancel_keeps_memory_and_does_not_save(tmp_path, monkeypatch):
+    imported_path = tmp_path / 'import.json'
+    imported_path.write_text(
+        json.dumps(
+            build_document(
+                {'同名分组': [{'html_content': '<p>导入</p>', 'tags': []}]},
+                ['同名分组'],
+                {},
+            ),
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        data_manager.QFileDialog,
+        'getOpenFileName',
+        lambda *_: (str(imported_path), 'JSON文件 (*.json)'),
+    )
+
+    class DummyManager(data_manager.DataManagerMixin):
+        def __init__(self):
+            self.data = {
+                '同名分组': [{'html_content': '<p>原内容</p>', 'tags': []}]
+            }
+            self.group_order = ['同名分组']
+            self.settings = {}
+            self.saved = False
+
+        def _ask_import_conflict_strategy(self, conflicts):
+            assert conflicts == ['同名分组']
+            return None
+
+        def save_data(self):
+            self.saved = True
+            return True
+
+    manager = DummyManager()
+    original_data = json.loads(json.dumps(manager.data, ensure_ascii=False))
+
+    manager.import_data()
+
+    assert manager.data == original_data
+    assert manager.group_order == ['同名分组']
+    assert manager.saved is False
+
+
+def test_import_different_group_succeeds_without_conflict_prompt(
+        tmp_path, monkeypatch):
+    imported_path = tmp_path / 'import-new-group.json'
+    imported_path.write_text(
+        json.dumps(
+            build_document(
+                {'新分组': [{'html_content': '<p>新内容</p>', 'tags': []}]},
+                ['新分组'],
+                {'custom_setting': '保留'},
+            ),
+            ensure_ascii=False,
+        ),
+        encoding='utf-8',
+    )
+    monkeypatch.setattr(
+        data_manager.QFileDialog,
+        'getOpenFileName',
+        lambda *_: (str(imported_path), 'JSON文件 (*.json)'),
+    )
+    messages = []
+    monkeypatch.setattr(
+        data_manager.QMessageBox,
+        'information',
+        lambda *args: messages.append(args),
+    )
+
+    class DummyManager(data_manager.DataManagerMixin):
+        def __init__(self):
+            self.data = {'现有分组': []}
+            self.group_order = ['现有分组']
+            self.settings = {'trigger_type': 'double_press'}
+            self.saved = False
+            self.refreshed = []
+
+        def _ask_import_conflict_strategy(self, _conflicts):
+            raise AssertionError('不同名分组不应弹出冲突选择')
+
+        def save_data(self):
+            self.saved = True
+            return True
+
+        def refresh_group_list(self):
+            self.refreshed.append('groups')
+
+        def refresh_entry_list(self):
+            self.refreshed.append('entries')
+
+    manager = DummyManager()
+
+    manager.import_data()
+
+    assert manager.saved is True
+    assert manager.group_order == ['现有分组', '新分组']
+    assert list(manager.data) == ['现有分组', '新分组']
+    assert manager.settings == {
+        'trigger_type': 'double_press',
+        'custom_setting': '保留',
+    }
+    assert manager.refreshed == ['groups', 'entries']
+    assert '已新增 1 个分组' in messages[0][2]

@@ -10,7 +10,7 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from utils import extract_preview, entry_matches, make_entry_label
+from utils import extract_preview, truncate_preview, entry_matches, make_entry_label
 from services.window_filters import is_shell_surface_window
 from services.window_activation import get_focused_window
 
@@ -297,14 +297,12 @@ class FloatingSearchWidget(QWidget):
             if group_name not in self.parent_app.data:
                 continue
             for i, entry in enumerate(self.parent_app.data[group_name]):
-                plain_text_raw = extract_preview(entry.get('html_content', ''), 100000)
+                plain_text_raw = extract_preview(entry.get('html_content', ''))
                 if not entry_matches(entry, self.pending_search_text,
                                      plain=plain_text_raw):
                     continue
                 tags_list = entry.get('tags', [])
-                preview = plain_text_raw[:MENU_PREVIEW_LENGTH]
-                if len(plain_text_raw) > MENU_PREVIEW_LENGTH:
-                    preview += '...'
+                preview = truncate_preview(plain_text_raw, MENU_PREVIEW_LENGTH)
                 results.append({'group': group_name, 'index': i, 'data': entry,
                                 'preview': preview, 'tags': tags_list})
         return results

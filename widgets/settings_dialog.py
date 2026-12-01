@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QTimeEdit
 )
 from config import (
+    BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
@@ -64,12 +65,9 @@ class BackupSection(QGroupBox):
         row_time.addWidget(QLabel('备份时间:'))
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat('HH:mm')
-        t = settings.get('backup_time', '12:00')
-        try:
-            hh, mm = t.split(':')
-            self.time_edit.setTime(QTime(int(hh), int(mm)))
-        except Exception:
-            self.time_edit.setTime(QTime(12, 0))
+        self.time_edit.setTime(QTime.fromString(
+            settings.get('backup_time', BACKUP_TIME_DEFAULT), 'HH:mm'
+        ))
         row_time.addWidget(self.time_edit)
         row_time.addStretch()
         form.addRow(row_time)
@@ -77,8 +75,8 @@ class BackupSection(QGroupBox):
         row_keep = QHBoxLayout()
         row_keep.addWidget(QLabel('保留份数:'))
         self.keep_spin = QSpinBox()
-        self.keep_spin.setRange(1, 100)
-        self.keep_spin.setValue(settings.get('backup_keep', 10))
+        self.keep_spin.setRange(BACKUP_KEEP_MIN, BACKUP_KEEP_MAX)
+        self.keep_spin.setValue(settings.get('backup_keep', BACKUP_KEEP_DEFAULT))
         self.keep_spin.setSuffix(' 份')
         row_keep.addWidget(self.keep_spin)
         row_keep.addStretch()

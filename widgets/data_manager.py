@@ -1,27 +1,31 @@
 import shutil
 import os
 import re
-from datetime import datetime, timedelta
+import tempfile
+from datetime import datetime, time, timedelta
+from html import unescape
+from pathlib import Path
 
 from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QMessageBox, QFileDialog
 
 from config import (
-    DATA_FILE, BACKUP_DIR, MEDIA_BASE_DIR, TRASH_DIR,
+    DATA_FILE, BACKUP_DIR, BACKUP_KEEP_DEFAULT, BACKUP_TIME_DEFAULT,
+    MEDIA_BASE_DIR, TRASH_DIR,
 )
 from services.data_store import (
-    IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE,
+    DataValidationError, IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE,
     atomic_write_json, build_document, load_json_document,
     merge_imported_groups, rotate_backups,
 )
-from services.media_paths import resolve_media_path
+from services.media_paths import MEDIA_SUBDIRECTORIES, resolve_media_path
 from utils import logger
 
 
-def ensure_directory(path):
-    """确保目录存在。"""
-    if path:
-        os.makedirs(path, exist_ok=True)
+MEDIA_REFERENCE_RE = re.compile(
+    r'''\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))''',
+    re.IGNORECASE,
+)
 
 
 class DataManagerMixin:
@@ -35,31 +39,25 @@ class DataManagerMixin:
 
     def load_data(self):
         self._data_write_blocked = False
-        path = DATA_FILE if os.path.exists(DATA_FILE) else self._legacy_data_file()
-        if path and os.path.exists(path):
+        path = self._data_file_path()
+        self.data, self.group_order, self.settings = {}, [], {}
+        if path:
             try:
                 obj = load_json_document(path)
-                self.data = obj.get('data', {})
-                self.group_order = obj.get('group_order', [])
-                self.settings = obj.get('settings', {})
+                self.data = obj['data']
+                self.group_order = obj['group_order']
+                self.settings = obj['settings']
             except Exception as e:
                 self._data_write_blocked = True
                 QMessageBox.warning(self, '数据加载失败', str(e))
-                self.data = {}
-                self.group_order = []
-                self.settings = {}
-        else:
-            self.data = {}
-            self.group_order = []
-            self.settings = {}
         for entries in self.data.values():
             for entry in entries:
                 entry.pop('_pinyin', None)
         self.refresh_group_list()
 
     @staticmethod
-    def _legacy_data_file():
-        for name in ('Data.json', 'date.json'):
+    def _data_file_path():
+        for name in (DATA_FILE, 'Data.json', 'date.json'):
             if os.path.exists(name):
                 return name
         return None
@@ -72,7 +70,6 @@ class DataManagerMixin:
             )
             return False
 
-        ensure_directory(os.path.dirname(DATA_FILE))
         try:
             document = build_document(self.data, self.group_order, self.settings)
             atomic_write_json(DATA_FILE, document)
@@ -103,14 +100,9 @@ class DataManagerMixin:
         self._backup_timer = timer
 
     def _compute_next_backup_time(self):
-        target = self.settings.get('backup_time', '12:00')
-        try:
-            hh, mm = target.split(':')
-            hh, mm = int(hh), int(mm)
-        except Exception:
-            hh, mm = 12, 0
+        target = time.fromisoformat(self.settings.get('backup_time', BACKUP_TIME_DEFAULT))
         now = datetime.now()
-        candidate = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        candidate = datetime.combine(now.date(), target)
         if candidate <= now:
             candidate = candidate + timedelta(days=1)
         return candidate
@@ -125,19 +117,17 @@ class DataManagerMixin:
         self._backup_next_time = self._compute_next_backup_time()
 
     def _do_scheduled_backup(self):
-        if not os.path.exists(DATA_FILE):
+        if getattr(self, '_data_write_blocked', False) or not os.path.exists(DATA_FILE):
             return
-        ensure_directory(BACKUP_DIR)
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         backup_path = os.path.join(BACKUP_DIR, f'Date_backup_{timestamp}.json')
         try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
             shutil.copy2(DATA_FILE, backup_path)
+            rotate_backups(BACKUP_DIR, self.settings.get('backup_keep', BACKUP_KEEP_DEFAULT))
             logger.info('定时备份完成: %s', backup_path)
-        except Exception as e:
+        except OSError as e:
             logger.error('定时备份失败: %s', e)
-            return
-        keep = int(self.settings.get('backup_keep', 10))
-        rotate_backups(BACKUP_DIR, keep)
 
     # ---- 导入 / 导出 --------------------------------------------------
 
@@ -252,67 +242,91 @@ class DataManagerMixin:
     # ---- 文件清理 -----------------------------------------------------
 
     def _clean_unused_files(self):
-        base = os.path.abspath(MEDIA_BASE_DIR)
-        images_dir = os.path.join(base, 'images')
-        files_dir = os.path.join(base, 'files')
-
-        referenced = set()
-        for group in self.data.values():
-            for entry in group:
-                html = entry.get('html_content', '')
-                for m in re.finditer(r'(?:src|href)=["\']([^"\']+)["\']', html):
-                    path = resolve_media_path(base, m.group(1), must_exist=True)
-                    if path:
-                        referenced.add(path)
-
-        unused = []
-        total_size = 0
-        for subdir in (images_dir, files_dir):
-            if not os.path.isdir(subdir):
-                continue
-            for fname in os.listdir(subdir):
-                fpath = os.path.join(subdir, fname)
-                if not os.path.isfile(fpath):
+        try:
+            base = self._local_directory(MEDIA_BASE_DIR)
+            referenced = self._referenced_media(base)
+            unused = []
+            total_size = 0
+            for name in sorted(MEDIA_SUBDIRECTORIES):
+                folder = base / name
+                if not folder.is_dir() or folder.resolve() != folder:
                     continue
-                if fpath not in referenced:
-                    size = os.path.getsize(fpath)
-                    total_size += size
-                    unused.append(fpath)
+                for file in sorted(folder.iterdir()):
+                    if file not in referenced and file.is_file() and file.resolve() == file:
+                        total_size += file.stat().st_size
+                        unused.append(file)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, '无法清理附件', str(e))
+            return
 
         if not unused:
             QMessageBox.information(self, '清理完成', '没有发现未使用的文件。')
             return
 
-        msg = f'发现 {len(unused)} 个未使用的文件，共 {self._format_size(total_size)}，是否清理？\n\n'
-        msg += f'(清理后文件将移到 "{TRASH_DIR}/" 便于撤销，可自行删除该目录彻底回收)\n\n'
-        for p in unused[:20]:
-            msg += f'  {os.path.relpath(p, base)}\n'
+        msg = (
+            f'发现 {len(unused)} 个未引用的文件，共 {self._format_size(total_size)}。\n'
+            f'文件将移到 "{TRASH_DIR}/" 下的独立目录，可按相对路径移回恢复。\n\n'
+        )
+        msg += '\n'.join(f'  {path.relative_to(base)}' for path in unused[:20])
         if len(unused) > 20:
-            msg += f'  ... 等共 {len(unused)} 个文件\n'
+            msg += f'\n  ... 等共 {len(unused)} 个文件'
 
         confirm = QMessageBox.question(
             self, '清理文件', msg,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
         )
-        if confirm == QMessageBox.StandardButton.Yes:
-            trash_base = os.path.abspath(TRASH_DIR)
-            ensure_directory(trash_base)
-            cleaned = 0
-            for p in unused:
-                try:
-                    rel = os.path.relpath(p, base)
-                    dest_dir = os.path.dirname(os.path.join(trash_base, rel))
-                    os.makedirs(dest_dir, exist_ok=True)
-                    dest = os.path.join(trash_base, rel)
-                    if os.path.exists(dest):
-                        os.remove(dest)
-                    shutil.move(p, dest)
-                    cleaned += 1
-                except Exception as e:
-                    logger.error('移动到回收区失败: %s -> %r (%s)', p, TRASH_DIR, e)
-            QMessageBox.information(self, '清理完成',
-                                    f'已清理 {cleaned} 个文件到 "{TRASH_DIR}/"，'
-                                    f'释放 {self._format_size(total_size)} 空间。')
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            referenced = self._referenced_media(base)
+            trash = self._local_directory(TRASH_DIR)
+            trash.mkdir(exist_ok=True)
+            batch = Path(tempfile.mkdtemp(prefix='清理_', dir=trash))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, '无法清理附件', str(e))
+            return
+
+        cleaned = 0
+        for file in unused:
+            try:
+                if file in referenced or not file.is_file() or file.resolve() != file:
+                    continue
+                destination = batch / file.relative_to(base)
+                destination.parent.mkdir(exist_ok=True)
+                file.rename(destination)
+                cleaned += 1
+            except OSError as e:
+                logger.error('移动到回收区失败: %s (%s)', file, e)
+        QMessageBox.information(
+            self, '清理完成',
+            f'已移动 {cleaned} 个文件到 "{batch}"，其余 {len(unused) - cleaned} 个未移动。',
+        )
+
+    @staticmethod
+    def _local_directory(directory):
+        path = Path(directory).absolute()
+        resolved = path.resolve()
+        if resolved != path.parent.resolve() / path.name:
+            raise ValueError(f'目录指向其他位置：{path}')
+        return resolved
+
+    def _referenced_media(self, base):
+        if getattr(self, '_data_write_blocked', False):
+            raise DataValidationError('原数据加载失败。请先恢复有效数据，再清理附件。')
+        path = self._data_file_path()
+        saved_data = load_json_document(path)['data'] if path else {}
+        referenced = set()
+        for data in (saved_data, self.data):
+            for entries in data.values():
+                for entry in entries:
+                    for match in MEDIA_REFERENCE_RE.finditer(entry.get('html_content', '')):
+                        value = unescape(next(filter(None, match.groups()), ''))
+                        candidate = resolve_media_path(base, value, must_exist=True)
+                        if candidate:
+                            referenced.add(Path(candidate))
+        return referenced
 
     @staticmethod
     def _format_size(size):

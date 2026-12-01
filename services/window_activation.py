@@ -183,11 +183,7 @@ def target_focus_restored(hwnd, focus_hwnd, win32gui_api, user32):
     if current_focus == focus_hwnd:
         return True
     try:
-        return bool(
-            current_focus and
-            (win32gui_api.IsChild(focus_hwnd, current_focus) or
-             win32gui_api.IsChild(current_focus, focus_hwnd))
-        )
+        return bool(current_focus and win32gui_api.IsChild(focus_hwnd, current_focus))
     except Exception:
         return False
 

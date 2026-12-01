@@ -11,9 +11,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtGui import QAction, QFont
 
-from config import LIST_PREVIEW_LENGTH
+from config import APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH
 from utils import (
-    get_default_icon, extract_preview, entry_matches, make_entry_label,
+    get_default_icon, extract_preview, truncate_preview, entry_matches, make_entry_label,
     invalidate_entry_pinyin_cache, logger
 )
 from listeners.hotkey_listener import HotKeyListenerThread
@@ -42,8 +42,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self._paste_target_hwnd = None
         self._paste_target_focus_hwnd = None
         self._paste_sequence_id = 0
-        self._paste_operations = []
-        self._paste_operation_index = 0
         self._last_geometry_str = ''
         self._backup_timer = None
 
@@ -58,7 +56,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self._apply_backup_schedule()
 
     def init_ui(self):
-        self.setWindowTitle('快捷回复')
+        self.setWindowTitle(APP_WINDOW_TITLE)
         self.setMinimumSize(680, 540)
 
         central = QWidget()
@@ -303,10 +301,14 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def _setup_tray(self):
         icon = get_default_icon()
         self.tray_icon = QSystemTrayIcon(icon, self)
-        tray_menu = QMenu()
+        self.tray_icon.setToolTip(APP_WINDOW_TITLE)
+        tray_menu = QMenu(self)
         show_action = QAction('显示窗口', self)
         show_action.triggered.connect(self.show_and_raise)
         tray_menu.addAction(show_action)
+        about_action = QAction(f'关于{APP_NAME}', self)
+        about_action.triggered.connect(self.show_about)
+        tray_menu.addAction(about_action)
         tray_menu.addSeparator()
         quit_action = QAction('退出程序', self)
         quit_action.triggered.connect(self.quit_app)
@@ -314,6 +316,9 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.tray_icon.setContextMenu(tray_menu)
         self.tray_icon.activated.connect(self.on_tray_activated)
         self.tray_icon.show()
+
+    def show_about(self):
+        QMessageBox.about(self, f'关于{APP_NAME}', f'{APP_WINDOW_TITLE}\n\n作者 {APP_AUTHOR}')
 
     def show_and_raise(self):
         self.showNormal()
@@ -397,11 +402,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
                 continue
             for i, entry in enumerate(self.data[group]):
                 html = entry.get('html_content', '')
-                preview = extract_preview(html, LIST_PREVIEW_LENGTH)
-                if not entry_matches(entry, filter_text, plain=preview):
+                plain = extract_preview(html)
+                if not entry_matches(entry, filter_text, plain=plain):
                     continue
                 item = QListWidgetItem(make_entry_label(
-                    preview, group, entry.get('tags', []),
+                    truncate_preview(plain, LIST_PREVIEW_LENGTH),
+                    group, entry.get('tags', []),
                     show_group=bool(filter_text),
                 ))
                 item.setData(Qt.ItemDataRole.UserRole, i)

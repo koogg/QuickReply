@@ -12,10 +12,7 @@ venv/
 .vscode/
 
 # 仅本地维护资料
-tests/
 docs/
-pytest.ini
-requirements-dev.txt
 
 # Qt
 *.ui.bak
@@ -24,7 +21,6 @@ requirements-dev.txt
 error.log
 backup/
 media_trash/
-QuickReply.spec
 
 # 打包产物
 build/

@@ -2,6 +2,11 @@ import json
 import os
 import tempfile
 from copy import deepcopy
+from datetime import time
+
+from config import (
+    BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
+)
 
 
 CURRENT_SCHEMA_VERSION = 1
@@ -88,8 +93,28 @@ def validate_document(document):
         raise DataValidationError('settings 必须是对象')
 
 
+def _normalize_backup_settings(settings):
+    settings = dict(settings)
+    if 'backup_enabled' in settings and not isinstance(settings['backup_enabled'], bool):
+        settings['backup_enabled'] = False
+    if 'backup_time' in settings:
+        try:
+            hour, minute = map(int, settings['backup_time'].split(':'))
+            settings['backup_time'] = time(hour, minute).isoformat(timespec='minutes')
+        except (AttributeError, ValueError):
+            settings['backup_time'] = BACKUP_TIME_DEFAULT
+    if 'backup_keep' in settings:
+        keep = settings['backup_keep']
+        try:
+            keep = int(keep) if type(keep) in (int, str) else BACKUP_KEEP_DEFAULT
+        except ValueError:
+            keep = BACKUP_KEEP_DEFAULT
+        settings['backup_keep'] = min(BACKUP_KEEP_MAX, max(BACKUP_KEEP_MIN, keep))
+    return settings
+
+
 def migrate_document(document):
-    """把旧格式迁移到当前内存格式；当前 v0 -> v1 只增加版本字段。"""
+    """迁移旧格式，并规范化当前程序使用的备份设置。"""
     if not isinstance(document, dict):
         raise DataValidationError('数据文件顶层必须是对象')
 
@@ -113,6 +138,7 @@ def migrate_document(document):
     if version != CURRENT_SCHEMA_VERSION:
         raise DataValidationError(f'缺少从数据版本 {version} 开始的迁移步骤')
     validate_document(migrated)
+    migrated['settings'] = _normalize_backup_settings(migrated['settings'])
     return migrated
 
 

@@ -82,11 +82,15 @@ def get_default_icon():
     return create_default_icon()
 
 
-def extract_preview(html_content, max_len):
+def extract_preview(html_content, max_len=None):
     if not html_content:
         return ''
     text = QTextDocumentFragment.fromHtml(html_content).toPlainText()
     text = text.replace('\n', ' ').replace('\r', '')
+    return text if max_len is None else truncate_preview(text, max_len)
+
+
+def truncate_preview(text, max_len):
     if len(text) > max_len:
         return text[:max_len] + '...'
     return text
@@ -105,7 +109,7 @@ def get_pinyin_variants(text):
         return '', ''
 
 
-def get_entry_pinyin_cache(entry):
+def get_entry_pinyin_cache(entry, *, plain=None):
     """缓存话术 entry 的全文 / 标签拼音，避免每次搜索都重算。
     缓存写入到 entry['_pinyin']，须由 save_data 在落盘前剔除。"""
     cache = entry.get('_pinyin')
@@ -113,8 +117,9 @@ def get_entry_pinyin_cache(entry):
         return cache
     cache = {'sp': '', 'qp': '', 'tags': []}
     if PINYIN_AVAILABLE:
-        text = extract_preview(entry.get('html_content', ''), 100000)
-        sp, qp = get_pinyin_variants(text)
+        if plain is None:
+            plain = extract_preview(entry.get('html_content', ''))
+        sp, qp = get_pinyin_variants(plain)
         cache['sp'] = sp
         cache['qp'] = qp
         for tag in entry.get('tags', []):
@@ -135,7 +140,7 @@ def entry_matches(entry, term, *, plain=None):
     if not term:
         return True
     if plain is None:
-        plain = extract_preview(entry.get('html_content', ''), 100000)
+        plain = extract_preview(entry.get('html_content', ''))
     lower = plain.lower()
     tags = entry.get('tags', [])
     tag_str = ' '.join(tags).lower()
@@ -143,7 +148,7 @@ def entry_matches(entry, term, *, plain=None):
         return True
     if not PINYIN_AVAILABLE:
         return False
-    cache = get_entry_pinyin_cache(entry)
+    cache = get_entry_pinyin_cache(entry, plain=plain)
     if term in cache['sp'] or term in cache['qp']:
         return True
     for ts, tq in cache['tags']:

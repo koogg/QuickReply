@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SPEC = os.path.join(ROOT, 'QuickReply.spec')
@@ -31,16 +32,14 @@ def _venv_python():
 
 def _run(cmd):
     print(f'[build] > {" ".join(cmd)}')
-    subprocess.check_call(cmd)
+    subprocess.check_call(cmd, cwd=ROOT)
 
 
 def check_prerequisites():
+    for path in (SPEC, os.path.join(ROOT, 'icon.ico')):
+        if not os.path.isfile(path):
+            _die(f'找不到构建文件 {path}')
     py = _venv_python()
-    if not os.path.exists(SPEC):
-        _die(f'找不到 {SPEC}，请确认在项目根目录执行。')
-    if not os.path.exists(os.path.join(ROOT, 'icon.ico')):
-        print('[build] 警告：未找到 icon.ico，exe 将使用默认图标。')
-    # 确保已安装 pyinstaller
     try:
         subprocess.check_call([py, '-c', 'import PyInstaller'])
     except subprocess.CalledProcessError:
@@ -50,10 +49,14 @@ def check_prerequisites():
 
 
 def clean():
-    for d in (BUILD, DIST, os.path.join(ROOT, 'dist')):
+    root = Path(ROOT)
+    for d in (BUILD, DIST):
+        path = Path(d)
+        if path.resolve() != root.resolve() / path.relative_to(root):
+            _die(f'构建目录指向其他位置：{path}')
         if os.path.exists(d):
             print(f'[build] 清理 {d}')
-            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(d)
 
 
 def build():
@@ -62,13 +65,9 @@ def build():
     _run([py, '-m', 'PyInstaller', SPEC, '--noconfirm',
           '--distpath', os.path.join(ROOT, 'dist'),
           '--workpath', BUILD])
-    if not os.path.exists(DIST):
-        _die('构建完成但未找到产物目录，请检查日志。')
-    # icon.ico 在 _internal/ 子目录下，复制一份到 exe 同级让用户可见
-    dep_ico = os.path.join(DIST, '_internal', 'icon.ico')
-    top_ico = os.path.join(DIST, 'icon.ico')
-    if os.path.exists(dep_ico) and not os.path.exists(top_ico):
-        shutil.copy2(dep_ico, top_ico)
+    if not os.path.isfile(os.path.join(DIST, 'QuickReply.exe')):
+        _die('构建完成但未找到 QuickReply.exe，请检查日志。')
+    shutil.copy2(os.path.join(ROOT, 'icon.ico'), DIST)
     total = 0
     for dirpath, _, files in os.walk(DIST):
         for f in files:

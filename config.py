@@ -1,3 +1,8 @@
+APP_NAME = '快捷回复'
+APP_VERSION = '1.0.6'
+APP_AUTHOR = 'KOOGG'
+APP_WINDOW_TITLE = f'{APP_NAME} v{APP_VERSION}'
+
 DATA_FILE = 'Date.json'
 BACKUP_DIR = 'backup'
 TRASH_DIR = 'media_trash'             # 清理文件时转移到此目录，便于撤销
@@ -10,6 +15,10 @@ LIST_PREVIEW_LENGTH = 45
 EDITOR_IMAGE_MAX_WIDTH = 50           # 编辑器内 img 显示宽度（仅用于显示，不写入保存内容）
 PASTE_TEXT_DELAY_MS = 80              # 分段文本粘贴后处理下一项的间隔(ms)
 PASTE_FILE_DELAY_MS = 250             # 文件粘贴后处理下一项的间隔(ms)
+BACKUP_TIME_DEFAULT = '12:00'
+BACKUP_KEEP_DEFAULT = 10
+BACKUP_KEEP_MIN = 1
+BACKUP_KEEP_MAX = 100
 SETTINGS_DOCK_WIDTH_DEFAULT = 260
 SETTINGS_DOCK_WIDTH_MIN = 120
 SETTINGS_DOCK_WIDTH_MAX = 600

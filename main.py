@@ -2,6 +2,8 @@ import os
 import sys
 import traceback
 
+from config import APP_NAME, APP_VERSION
+
 
 os.environ['QT_LOGGING_RULES'] = '*.debug=false'
 os.environ['QT_IMAGEIO_MAXALLOC'] = '0'
@@ -51,13 +53,14 @@ def main():
     from PyQt6.QtCore import QSharedMemory
     from PyQt6.QtWidgets import QApplication, QMessageBox
     app = QApplication(sys.argv)
-    app.setApplicationName('快捷回复')
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
 
     # 单实例互斥：第二次启动时提示并退出，避免多开窗口
     single_instance = QSharedMemory('QuickReply_SingleInstance_9f3b1c7e')
     if not single_instance.create(1):
         if single_instance.error() == QSharedMemory.SharedMemoryError.AlreadyExists:
-            QMessageBox.information(None, '快捷回复', '快捷回复已在运行中，请勿重复打开。')
+            QMessageBox.information(None, APP_NAME, f'{APP_NAME}已在运行中，请勿重复打开。')
         sys.exit(0)
 
     from main_window import KefuHelperApp
