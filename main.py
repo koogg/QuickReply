@@ -23,6 +23,13 @@ def _setup_workdir():
 
 
 def show_error_and_exit(exc_type, exc_value, exc_tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is None:
+            raise SystemExit(130)
+        app.exit(130)
+        return
     error_msg = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
     try:
         from utils import logger
@@ -53,6 +60,8 @@ def main():
     from PyQt6.QtCore import QSharedMemory
     from PyQt6.QtWidgets import QApplication, QMessageBox
     app = QApplication(sys.argv)
+    from widgets.app_ui import configure_application_ui
+    configure_application_ui(app)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
 
@@ -65,6 +74,7 @@ def main():
 
     from main_window import KefuHelperApp
     window = KefuHelperApp()
+    app.aboutToQuit.connect(window.stop_background_tasks)
     window.show()
 
     sys.exit(app.exec())

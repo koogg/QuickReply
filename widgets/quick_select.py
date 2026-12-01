@@ -1,13 +1,15 @@
 import ctypes
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, QEvent
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QListWidget,
     QListWidgetItem, QLineEdit, QLabel, QPushButton, QApplication
 )
 
+from widgets.app_ui import toolbar_icon
 from config import MENU_PREVIEW_LENGTH
+from widgets.theme import SEARCH_HINT
 from utils import extract_preview, truncate_preview, entry_matches, make_entry_label
 from services.window_activation import get_focused_window
 
@@ -17,6 +19,7 @@ class QuickSelectPopup(QWidget):
 
     def __init__(self, parent_app=None):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setWindowIcon(toolbar_icon('quick'))
         self.parent_app = parent_app
         self.target_hwnd = None
         self.target_focus_hwnd = None
@@ -26,7 +29,6 @@ class QuickSelectPopup(QWidget):
 
         self._init_ui()
         self._load_data()
-        self._apply_style()
 
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
@@ -36,11 +38,15 @@ class QuickSelectPopup(QWidget):
         search_layout = QHBoxLayout()
         search_layout.setContentsMargins(6, 6, 6, 4)
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText('搜索话术...')
+        self.search_edit.addAction(toolbar_icon('quick'), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._on_search)
+        self._composing = False
+        self.search_edit.installEventFilter(self)
+        self.search_edit.returnPressed.connect(self._send_current)
         search_layout.addWidget(self.search_edit)
-        close_btn = QPushButton('X')
+        close_btn = QPushButton('×')
         close_btn.setFixedSize(24, 24)
         close_btn.clicked.connect(self.close)
         close_btn.setToolTip('关闭')
@@ -69,7 +75,12 @@ class QuickSelectPopup(QWidget):
         self.entry_list = QListWidget()
         self.entry_list.itemClicked.connect(self._send_entry)
         right_layout.addWidget(QLabel('话术'))
+        self.entry_list.installEventFilter(self)
         right_layout.addWidget(self.entry_list)
+        self.empty_label = QLabel('暂无话术')
+        self.empty_label.setObjectName("emptyState")
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        right_layout.addWidget(self.empty_label, 1)
         right_panel.setMinimumWidth(220)
         splitter.addWidget(right_panel)
 
@@ -78,54 +89,6 @@ class QuickSelectPopup(QWidget):
         self.right_panel = right_panel
         splitter.setSizes([140, 280])
         main_layout.addWidget(splitter)
-
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QuickSelectPopup {
-                background-color: rgb(232, 242, 252);
-                border: 1px solid #B0B0B0;
-            }
-            QLineEdit {
-                padding: 4px 6px;
-                font-size: 10pt;
-                border: 1px solid #C0C0C0;
-                border-radius: 3px;
-            }
-            QListWidget {
-                font-size: 10pt;
-                border: 1px solid #D0D0D0;
-                border-radius: 3px;
-                background-color: #FAFAFA;
-            }
-            QListWidget::item {
-                padding: 4px 6px;
-                border-radius: 2px;
-            }
-            QListWidget::item:selected {
-                background-color: #0078D7;
-                color: white;
-            }
-            QListWidget::item:hover {
-                background-color: #E8F0FE;
-            }
-            QLabel {
-                font-size: 9pt;
-                color: #666666;
-                padding: 2px 2px 0 2px;
-            }
-            QPushButton {
-                font-size: 10pt;
-                font-weight: bold;
-                border: none;
-                background: transparent;
-                color: #888;
-            }
-            QPushButton:hover {
-                color: #333;
-                background: #E0E0E0;
-                border-radius: 3px;
-            }
-        """)
 
     def _load_data(self):
         self.group_list.blockSignals(True)
@@ -140,6 +103,8 @@ class QuickSelectPopup(QWidget):
 
         if self.group_list.count() > 0:
             self.group_list.setCurrentRow(0)
+        else:
+            self._refresh_entries()
 
     def _current_group(self):
         item = self.group_list.currentItem()
@@ -177,7 +142,38 @@ class QuickSelectPopup(QWidget):
                 li.setData(self.ENTRY_GROUP_ROLE, group)
                 li.setToolTip(entry.get('html_content', ''))
                 self.entry_list.addItem(li)
+        self.entry_list.setCurrentRow(0)
         self.entry_list.blockSignals(False)
+        empty = self.entry_list.count() == 0
+        self.empty_label.setText('没有找到匹配的话术' if filter_text else '暂无话术')
+        self.empty_label.setVisible(empty)
+        self.entry_list.setVisible(not empty)
+
+    def _send_current(self):
+        if not self._composing:
+            self._send_entry(self.entry_list.currentItem())
+
+    def eventFilter(self, obj, event):
+        if obj is self.search_edit and event.type() == QEvent.Type.InputMethod:
+            self._composing = bool(event.preeditString())
+        if event.type() == QEvent.Type.KeyPress and not self._composing:
+            key = event.key()
+            if obj is self.search_edit and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                step = 1 if key == Qt.Key.Key_Down else -1
+                row = max(0, min(self.entry_list.currentRow() + step, self.entry_list.count() - 1))
+                self.entry_list.setCurrentRow(row)
+                return True
+            if obj is self.entry_list and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._send_current()
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and not self._composing:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
 
     def _on_search(self, text):
         self._refresh_entries(text.strip().lower())
@@ -227,7 +223,8 @@ class QuickSelectPopup(QWidget):
             self.move(x, y)
         else:
             self.move(cursor)
-        self._load_data()
+        self._composing = False
         self.search_edit.clear()
+        self._load_data()
         self.search_edit.setFocus()
         self.show()

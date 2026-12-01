@@ -1,3 +1,5 @@
+import os
+
 from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
@@ -5,16 +7,20 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QApplication
 )
 
+from widgets.app_ui import toolbar_icon
 from config import (
     MENU_PREVIEW_LENGTH, SETTINGS_DOCK_SAVE_DELAY_MS,
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
 from utils import extract_preview, truncate_preview, entry_matches, make_entry_label
+from widgets.theme import SEARCH_HINT
 from services.window_filters import is_shell_surface_window
 from services.window_activation import get_focused_window
 
 try:
+    import win32api
+    import win32process
     import win32gui
     import ctypes
     from ctypes import wintypes, windll, byref, sizeof
@@ -29,27 +35,15 @@ except ImportError:
     sizeof = None
 
 
-def _get_dpi_scale(hwnd):
-    try:
-        MONITOR_DEFAULTTONEAREST = 2
-        hmon = ctypes.windll.user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
-        dpi_x = ctypes.c_uint()
-        dpi_y = ctypes.c_uint()
-        ctypes.windll.shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
-        return dpi_x.value / 96.0, dpi_y.value / 96.0
-    except Exception:
-        return 1.0, 1.0
-
-
 class FloatingSearchWidget(QWidget):
     def __init__(self, parent_app=None):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setWindowIcon(toolbar_icon('search'))
         self.parent_app = parent_app
         self.last_tracked_hwnd = None
         self.last_tracked_focus_hwnd = None
-        self.self_hwnd = None
-        self.main_window_hwnd = None
-        self._orientation = '底部'
+        self._orientation = None
         self._last_x = -1
         self._last_y = -1
         self.init_ui()
@@ -69,35 +63,14 @@ class FloatingSearchWidget(QWidget):
         self._dirty_dock_width = None
 
     def init_ui(self):
-        self.setStyleSheet("""
-            FloatingSearchWidget {
-                background-color: #FFFFFF;
-                border: 1px solid #A0A0A0;
-                border-radius: 4px;
-            }
-            QLineEdit {
-                padding: 4px 8px;
-                font-size: 10pt;
-                border: 1px solid #C0C0C0;
-                border-radius: 3px;
-            }
-            QLineEdit:focus { border-color: #4A90D9; }
-            QListWidget {
-                font-size: 10pt;
-                border: none;
-                background-color: #FAFAFA;
-            }
-            QListWidget::item { padding: 5px 8px; border-radius: 2px; outline: none; border: none; }
-            QListWidget::item:selected { background-color: #0078D7; color: white; outline: none; border: none; }
-            QListWidget::item:hover { background-color: #E8F0FE; outline: none; border: none; }
-        """)
 
         self.main_layout = QVBoxLayout(self)
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
         self.search_edit = QLineEdit(self)
-        self.search_edit.setPlaceholderText('搜索话术...')
+        self.search_edit.addAction(toolbar_icon('search'), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.returnPressed.connect(self.on_enter_pressed)
         self.search_edit.textChanged.connect(self.on_search_text_changed)
@@ -114,10 +87,16 @@ class FloatingSearchWidget(QWidget):
         self._resize_start_w = 0
 
     def set_orientation(self, orientation):
+        if self._orientation == orientation:
+            if orientation == '右侧':
+                self._enforce_right_width()
+            return
         self._orientation = orientation
         self._last_x = -1
         self._last_y = -1
         self._rebuild_layout()
+        if self.isVisible() and self._orientation == '右侧':
+            self._refresh_result_list()
 
     def _rebuild_layout(self):
         is_right = self._orientation == '右侧'
@@ -137,6 +116,7 @@ class FloatingSearchWidget(QWidget):
             self.result_list.show()
             if self.results_menu:
                 self.results_menu.close()
+                self.results_menu.deleteLater()
                 self.results_menu = None
         else:
             self.setMinimumSize(200, 30)
@@ -147,10 +127,6 @@ class FloatingSearchWidget(QWidget):
             if self.main_layout.indexOf(self.result_list) != -1:
                 self.main_layout.removeWidget(self.result_list)
             self.result_list.hide()
-
-    def _ensure_size(self):
-        if self._orientation == '右侧':
-            self._enforce_right_width()
 
     def _enforce_right_width(self):
         target = (
@@ -164,44 +140,45 @@ class FloatingSearchWidget(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self.self_hwnd = int(self.winId()) if self.winId() else None
-        if self.parent_app and self.parent_app.winId():
-            self.main_window_hwnd = int(self.parent_app.winId())
         pos = self.parent_app.settings.get('dock_position', '底部') if self.parent_app else '底部'
         self.set_orientation(pos)
+        if self._orientation == '右侧':
+            self._refresh_result_list()
         self.position_timer.start(100)
-        # 立刻按当前前台窗口在正确的显示器上定位一次，避免在主屏闪一下
-        QTimer.singleShot(0, self.update_position)
-        QTimer.singleShot(50, self._ensure_size)
+        self.update_position()
 
     def hideEvent(self, event):
         super().hideEvent(event)
         self.position_timer.stop()
+        self.search_timer.stop()
+        self._flush_dock_width()
         if self.results_menu:
             self.results_menu.close()
+            self.results_menu.deleteLater()
+            self.results_menu = None
+        self.search_edit.clear()
+        self.result_list.clear()
+        self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
+        self._last_x = self._last_y = None
+        self._resizing = False
+        self.unsetCursor()
 
     def update_position(self):
         if not HAS_WIN32 or not win32gui:
             return
         try:
             hwnd = win32gui.GetForegroundWindow()
-            if not hwnd:
+            if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
                 return
             if is_shell_surface_window(hwnd, win32gui):
                 return
-            if self.self_hwnd and hwnd == self.self_hwnd:
+            if win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
                 return
-            if self.main_window_hwnd and hwnd == self.main_window_hwnd:
-                return
-            if self.results_menu and self.results_menu.isVisible():
-                menu_hwnd = int(self.results_menu.winId()) if self.results_menu.winId() else None
-                if menu_hwnd and hwnd == menu_hwnd:
-                    return
 
             rect = wintypes.RECT()
             DWMWA_EXTENDED_FRAME_BOUNDS = 9
             result = windll.dwmapi.DwmGetWindowAttribute(
-                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                ctypes.c_void_p(hwnd), DWMWA_EXTENDED_FRAME_BOUNDS,
                 byref(rect), sizeof(rect)
             )
             if result != 0:
@@ -209,24 +186,26 @@ class FloatingSearchWidget(QWidget):
                 rect.left, rect.top, rect.right, rect.bottom = \
                     wr[0], wr[1], wr[2], wr[3]
 
-            scale_x, scale_y = _get_dpi_scale(hwnd)
-            win_left = int(rect.left / scale_x)
-            win_top = int(rect.top / scale_y)
-            win_right = int(rect.right / scale_x)
-            win_bottom = int(rect.bottom / scale_y)
-            win_width = win_right - win_left
-            win_height = win_bottom - win_top
-
-            # 找到目标窗口所在的 Qt 屏幕 —— 多显示器情况下必须据此把 widget
-            # 放到同一块屏，否则会被系统推回主屏或落到副屏外。
-            center = QPoint(int(win_left + win_width / 2),
-                            int(win_top + win_height / 2))
-            screen = QApplication.screenAt(center) or QApplication.primaryScreen()
+            monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, 2))
+            screen = next((s for s in QApplication.screens()
+                           if s.name().casefold() == monitor['Device'].casefold()), None)
+            origin_x, origin_y = monitor['Monitor'][:2]
+            if screen is None:
+                # Qt 有时返回显示器型号而非 Win32 设备名。
+                screen = QApplication.screenAt(QPoint(origin_x, origin_y)) or QApplication.primaryScreen()
             if screen is None:
                 return
+            # 只缩放相对目标显示器原点的距离，保留副屏的虚拟桌面坐标。
+            scale = screen.devicePixelRatio()
+            win_left = screen.geometry().x() + round((rect.left - origin_x) / scale)
+            win_top = screen.geometry().y() + round((rect.top - origin_y) / scale)
+            win_width = round((rect.right - rect.left) / scale)
+            win_height = round((rect.bottom - rect.top) / scale)
+            win_right = win_left + win_width
+            win_bottom = win_top + win_height
             sg = screen.availableGeometry()
 
-            if self._orientation == '右侧' and win_height > 200:
+            if self._orientation == '右侧':
                 self._enforce_right_width()
                 w_size = self.width() or self.sizeHint().width()
                 max_h = max(200, int(win_height - 20))
@@ -236,8 +215,8 @@ class FloatingSearchWidget(QWidget):
                 x = int(win_right) + 2
                 y = int(win_top) + 5
             elif win_width > 100:
-                self.setFixedWidth(win_width)
-                w_size = win_width
+                w_size = min(win_width, sg.width())
+                self.setFixedWidth(w_size)
                 h_size = self.height() or self.sizeHint().height()
                 x = int(win_left)
                 y = int(win_bottom)
@@ -274,6 +253,8 @@ class FloatingSearchWidget(QWidget):
     def on_search_text_changed(self, text):
         self.pending_search_text = text.strip().lower()
         self.search_timer.stop()
+        if not self.isVisible():
+            return
         if not self.pending_search_text:
             if self._orientation == '右侧':
                 self._refresh_result_list()
@@ -284,15 +265,17 @@ class FloatingSearchWidget(QWidget):
 
     def _do_search(self):
         search_term = self.pending_search_text
-        if not search_term:
+        if not self.isVisible() or not search_term:
             return
         if self._orientation == '右侧':
             self._refresh_result_list()
         else:
             self._show_menu_results()
 
-    def _collect_results(self):
+    def _collect_results(self, limit=None):
         results = []
+        if limit is not None and limit <= 0:
+            return results
         for group_name in self.parent_app.group_order:
             if group_name not in self.parent_app.data:
                 continue
@@ -305,13 +288,15 @@ class FloatingSearchWidget(QWidget):
                 preview = truncate_preview(plain_text_raw, MENU_PREVIEW_LENGTH)
                 results.append({'group': group_name, 'index': i, 'data': entry,
                                 'preview': preview, 'tags': tags_list})
+                if limit is not None and len(results) >= limit:
+                    return results
         return results
 
     def _refresh_result_list(self):
-        results = self._collect_results()
+        results = self._collect_results(30)
         self.result_list.blockSignals(True)
         self.result_list.clear()
-        for r in results[:30]:
+        for r in results:
             item = QListWidgetItem(
                 make_entry_label(r['preview'], r['group'], r['tags'],
                                  show_group=True))
@@ -322,7 +307,7 @@ class FloatingSearchWidget(QWidget):
         self.result_list.blockSignals(False)
 
     def _show_menu_results(self):
-        results = self._collect_results()
+        results = self._collect_results(15)
         if not results:
             if self.results_menu:
                 self.results_menu.close()
@@ -331,23 +316,21 @@ class FloatingSearchWidget(QWidget):
             self.results_menu.close()
             self.results_menu.deleteLater()
         self.results_menu = QMenu(self)
-        self.results_menu.setStyleSheet("""
-            QMenu { font-family: 'Microsoft YaHei UI'; background: white; border: 1px solid #C0C0C0;
-                   border-radius: 3px; font-size: 11pt; padding: 2px; }
-            QMenu::item { padding: 6px 20px; border-radius: 3px; }
-            QMenu::item:selected { background-color: #0078D7; color: white; }
-        """)
-        for r in results[:15]:
+        for r in results:
             action = self.results_menu.addAction(
                 make_entry_label(r['preview'], r['group'], r['tags'],
                                  show_group=True))
-            action.setToolTip(r['data'].get('html_content', ''))
+            action.setData(r['data'].get('html_content', ''))
             action.triggered.connect(self._on_menu_selected)
         global_pos = self.mapToGlobal(QPoint(0, 0))
         menu_height = self.results_menu.sizeHint().height()
         self.results_menu.popup(QPoint(global_pos.x(), global_pos.y() - menu_height))
         self.results_menu.installEventFilter(self)
-        QTimer.singleShot(0, self.search_edit.setFocus)
+        QTimer.singleShot(0, self._focus_search_if_visible)
+
+    def _focus_search_if_visible(self):
+        if self.isVisible() and self.results_menu and self.results_menu.isVisible():
+            self.search_edit.setFocus()
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.KeyPress:
@@ -373,7 +356,7 @@ class FloatingSearchWidget(QWidget):
     def _on_menu_selected(self):
         action = self.sender()
         if action:
-            html = action.toolTip()
+            html = action.data()
             if html and self.last_tracked_hwnd:
                 self.parent_app._do_paste_text(
                     html,

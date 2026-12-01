@@ -41,3 +41,14 @@ def test_entry_matches_pinyin_and_invalidates_cache(monkeypatch):
 
 def test_empty_search_matches_every_entry():
     assert utils.entry_matches({'html_content': '', 'tags': []}, '')
+
+
+def test_preview_cache_uses_html_content_and_skips_large_inputs():
+    cache = utils._cached_plain_text
+    cache.cache_clear()
+    assert utils.extract_preview('<p>原文</p>') == '原文'
+    assert utils.extract_preview('<p>原文</p>', 1) == '原...'
+    assert utils.extract_preview('<p>改后</p>') == '改后'
+    assert cache.cache_info().hits == 1
+    utils.extract_preview('字' * 8193)
+    assert cache.cache_info().currsize == 2

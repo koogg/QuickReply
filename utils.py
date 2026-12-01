@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import sys
 import os
 import logging
@@ -85,9 +87,17 @@ def get_default_icon():
 def extract_preview(html_content, max_len=None):
     if not html_content:
         return ''
+    # 大段富文本可能含有内嵌图片，不把它们留在运行时缓存中。
+    plain = _cached_plain_text(html_content) if len(html_content) <= 8192 else _plain_text(html_content)
+    return plain if max_len is None else truncate_preview(plain, max_len)
+
+
+def _plain_text(html_content):
     text = QTextDocumentFragment.fromHtml(html_content).toPlainText()
-    text = text.replace('\n', ' ').replace('\r', '')
-    return text if max_len is None else truncate_preview(text, max_len)
+    return text.replace('\n', ' ').replace('\r', '')
+
+
+_cached_plain_text = lru_cache(maxsize=2048)(_plain_text)
 
 
 def truncate_preview(text, max_len):

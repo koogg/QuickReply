@@ -1,0 +1,129 @@
+"""从主窗口编辑器新增话术，经 JSON 重载，再交给快捷选择和接收控件。"""
+from pathlib import Path
+
+import pytest
+from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtGui import QImage, QTextDocumentFragment
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QFileDialog, QMainWindow, QTextEdit
+
+from main_window import KefuHelperApp
+from widgets.editor import RichHuashuEditDialog
+from widgets.quick_select import QuickSelectPopup
+
+
+class EditorTestWindow(KefuHelperApp):
+    def __init__(self):
+        QMainWindow.__init__(self)
+        self.data = {'测试': []}
+        self.group_order = ['测试']
+        self.settings = {}
+        self.init_ui()
+        self.refresh_group_list()
+
+
+@pytest.fixture
+def add_from_editor(qapp, tmp_path, monkeypatch):
+    work = tmp_path / '临时工作 & files'
+    work.mkdir()
+    monkeypatch.chdir(work)
+    files = {}
+    for key, filename in [('A', '演示 A&B.txt'), ('B', '第二份.txt')]:
+        path = work / filename
+        path.write_text(key, encoding='utf8')
+        files[key] = path
+    image = QImage(4, 4, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.blue)
+    files['图片'] = work / '示例图.png'
+    assert image.save(str(files['图片']))
+
+    def create(parts):
+        window = EditorTestWindow()
+        pending = iter(str(files[part]) for part in parts if part in files)
+        monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *args: ([next(pending)], ''))
+        def enter_content():
+            dialog = qapp.activeModalWidget()
+            for part in parts:
+                if part in files:
+                    dialog.insert_file_btn.click()
+                else:
+                    dialog.content_edit.insertPlainText(part)
+            dialog.tags_edit.setText('回归')
+            dialog.accept_dialog()
+        QTimer.singleShot(0, enter_content)
+        window.add_entry_btn.click()
+        window.load_data()
+        entry, = window.data['测试']
+        assert entry['tags'] == ['回归']
+        reopened = RichHuashuEditDialog(entry['html_content'], entry['tags'], parent=window)
+        html = reopened.get_html_content()
+        assert str(work).replace('\\', '/') not in html
+        return window, html
+    return create
+
+
+@pytest.mark.parametrize('parts', [
+    ['纯文字'], ['A'], ['A', 'B'], ['开头', 'A', '中间', 'B', '结尾'], ['A', '结尾'],
+    ['开头', '图片', '结尾'],
+])
+def test_saved_content_preserves_order_and_file_bytes(add_from_editor, parts):
+    window, html = add_from_editor(parts)
+    items = []
+    for op in window._build_paste_operations(html):
+        if op[0] == 'file':
+            items.append(Path(op[1]).read_text(encoding='utf8'))
+        elif '图片' in parts:
+            assert '<img' in op[1]
+            items.extend(op[2].replace('\ufffc', '|图片|').split('|'))
+        else:
+            items.append(op[2])
+    assert items == parts
+
+
+def test_mixed_reply_reaches_receiving_editor(qapp, add_from_editor, monkeypatch):
+    # offscreen 使用进程专用剪贴板，避免覆盖桌面用户的剪贴板。
+    if qapp.platformName() != 'offscreen':
+        pytest.skip('仅在独立 Qt 剪贴板中执行收件验证')
+    parts = ['开头', 'A', '中间', 'B', '结尾']
+    window, _ = add_from_editor(parts)
+    received = []
+
+    class Receiver(QTextEdit):
+        def insertFromMimeData(self, source):
+            if source.hasUrls():
+                url, = source.urls()
+                received.append(Path(url.toLocalFile()).read_text(encoding='utf8'))
+            else:
+                received.append(QTextDocumentFragment.fromHtml(source.html()).toPlainText())
+                super().insertFromMimeData(source)
+
+    receiver = Receiver()
+    receiver.show()
+    def paste_to_receiver():
+        QTest.keyClick(receiver, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        return True
+    monkeypatch.setattr(window, '_paste_ctrl_v', paste_to_receiver)
+    popup = QuickSelectPopup(window)
+    popup.target_hwnd = int(receiver.winId())
+    popup.show()
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Return)
+    for _ in range(100):
+        QTest.qWait(30)
+        if received == parts:
+            break
+    assert received == parts
+    assert receiver.toPlainText() == '开头中间结尾'
+    QTest.qWait(150)
+    assert window._paste_target_hwnd is None
+
+
+def test_append_after_reopening_attachment(add_from_editor):
+    from PyQt6.QtGui import QTextCursor
+
+    window, html = add_from_editor(['A'])
+    dialog = RichHuashuEditDialog(html, parent=window)
+    dialog.content_edit.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(dialog.content_edit, 'after')
+    operations = window._build_paste_operations(dialog.get_html_content())
+    assert [op[0] for op in operations] == ['file', 'html']
+    assert operations[1][2] == 'after'

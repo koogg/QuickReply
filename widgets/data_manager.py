@@ -63,6 +63,9 @@ class DataManagerMixin:
         return None
 
     def save_data(self):
+        return self._save_document(self.data, self.group_order, self.settings)
+
+    def _save_document(self, data, group_order, settings):
         if getattr(self, '_data_write_blocked', False):
             QMessageBox.warning(
                 self, '数据保存已阻止',
@@ -71,7 +74,7 @@ class DataManagerMixin:
             return False
 
         try:
-            document = build_document(self.data, self.group_order, self.settings)
+            document = build_document(data, group_order, settings)
             atomic_write_json(DATA_FILE, document)
             return True
         except Exception as e:

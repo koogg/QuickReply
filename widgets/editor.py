@@ -1,14 +1,16 @@
+from html import escape, unescape
 import os
 import re
 import shutil
 import uuid
 
-from PyQt6.QtGui import QFont, QImageReader
+from PyQt6.QtGui import QFont, QImageReader, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (
     QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QLineEdit, QDialogButtonBox, QMessageBox, QFileDialog
 )
 
+from widgets.app_ui import toolbar_icon
 from config import (
     MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
     EDITOR_IMAGE_MAX_WIDTH
@@ -47,13 +49,14 @@ class CustomTextEdit(QTextEdit):
 class RichHuashuEditDialog(QDialog):
     def __init__(self, html_content=None, tags=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('编辑话术内容')
+        self.setWindowTitle('编辑话术' if html_content else '新建话术')
+        self.setWindowIcon(toolbar_icon('edit' if html_content else 'entry'))
         self.setMinimumSize(550, 500)
 
         layout = QVBoxLayout(self)
 
         toolbar_layout = QHBoxLayout()
-        self.insert_file_btn = QPushButton('插入文件')
+        self.insert_file_btn = QPushButton(toolbar_icon('attachment'), '插入文件')
         self.insert_file_btn.clicked.connect(lambda: self.insert_file_action())
         toolbar_layout.addWidget(self.insert_file_btn)
 
@@ -62,6 +65,7 @@ class RichHuashuEditDialog(QDialog):
 
         self.content_edit = CustomTextEdit(self)
         self.content_edit.setAcceptRichText(True)
+        self.content_edit.cursorPositionChanged.connect(self._leave_attachment_link)
         if html_content:
             self.content_edit.setHtml(self._prepare_html_for_editing(html_content))
         self.content_edit.setFont(QFont('Arial', 10))
@@ -85,6 +89,26 @@ class RichHuashuEditDialog(QDialog):
         self.setLayout(layout)
         self.setSizeGripEnabled(True)
         self._ensure_media_dirs_exist()
+
+    def _leave_attachment_link(self):
+        cursor = self.content_edit.textCursor()
+        if cursor.hasSelection():
+            return
+        fmt = cursor.charFormat()
+        href = fmt.anchorHref()
+        if not href:
+            return
+        if not (resolve_media_path(MEDIA_BASE_DIR, href) or to_media_relative_path(MEDIA_BASE_DIR, href)):
+            return
+        # 链接中间仍可编辑文件名；光标在链接末端时，继续输入应产生普通正文。
+        if cursor.movePosition(QTextCursor.MoveOperation.NextCharacter, QTextCursor.MoveMode.KeepAnchor):
+            if cursor.charFormat().anchorHref() == href:
+                return
+        fmt.setAnchor(False)
+        fmt.setAnchorHref('')
+        fmt.clearProperty(QTextFormat.Property.ForegroundBrush)
+        fmt.clearProperty(QTextFormat.Property.TextUnderlineStyle)
+        self.content_edit.setCurrentCharFormat(fmt)
 
     def _ensure_media_dirs_exist(self):
         try:
@@ -135,7 +159,7 @@ class RichHuashuEditDialog(QDialog):
             full_path = resolve_media_path(abs_base, rel_path, must_exist=True)
             if full_path:
                 abs_path = full_path.replace('\\', '/')
-                return f'{attr}={quote}{abs_path}{quote}'
+                return f'{attr}="{escape(abs_path)}"'
             return m.group(0)
         html = pattern.sub(repl, html_str)
 
@@ -162,7 +186,7 @@ class RichHuashuEditDialog(QDialog):
         if rel_path:
             abs_path = os.path.abspath(os.path.join(MEDIA_BASE_DIR, rel_path)).replace('\\', '/')
             cursor = self.content_edit.textCursor()
-            cursor.insertHtml(f'<img src="{abs_path}" width="{EDITOR_IMAGE_MAX_WIDTH}" />')
+            cursor.insertHtml(f'<img src="{escape(abs_path)}" width="{EDITOR_IMAGE_MAX_WIDTH}" />')
 
     def insert_file_link_action(self, file_path=None):
         if not file_path:
@@ -174,7 +198,12 @@ class RichHuashuEditDialog(QDialog):
         if rel_path:
             filename = os.path.basename(file_path)
             cursor = self.content_edit.textCursor()
-            cursor.insertHtml(f'<a href="{rel_path}">{filename}</a>')
+            original_format = cursor.charFormat()
+            original_format.setAnchor(False)
+            original_format.setAnchorHref('')
+            cursor.insertHtml(f'<a href="{escape(rel_path)}">{escape(filename)}</a>')
+            self.content_edit.setTextCursor(cursor)
+            self.content_edit.setCurrentCharFormat(original_format)
 
     def insert_file_action(self, file_path=None):
         if file_path is None:
@@ -199,12 +228,13 @@ class RichHuashuEditDialog(QDialog):
             attr_full = match.group(0)
             attr_name = match.group(1)
             quote = match.group(2)
-            path = match.group(3)
+            path = unescape(match.group(3))
             rel_path = to_media_relative_path(MEDIA_BASE_DIR, path)
             if rel_path:
-                return f'{attr_name}{quote}{rel_path}{quote}'
+                return f'{attr_name}{quote}{escape(rel_path)}{quote}'
             return attr_full
-        pattern = re.compile(r'((?:src|href)\s*=\s*)(["\']?)([^"\'\s>]+)\2', re.IGNORECASE)
+        # QTextEdit.toHtml() 输出带引号的属性，包括路径中的空格。
+        pattern = re.compile(r"""((?:src|href)\s*=\s*)(["'])(.*?)\2""", re.IGNORECASE)
         html = pattern.sub(convert_to_relative, html)
 
         # 剥离 img 标签上的 width / height，避免贴入聊天框时被压缩

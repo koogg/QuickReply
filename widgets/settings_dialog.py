@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import (
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox, QFormLayout,
     QPushButton, QTimeEdit
 )
+from widgets.app_ui import toolbar_icon
 from config import (
     BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
@@ -15,25 +16,8 @@ from widgets.hotkey_edit import HotkeyLineEdit
 # ---- 设置项小工具 ----------------------------------------------------------
 
 def _section(title):
-    """构造一个带标题 + 阴影样式的分组容器。"""
+    """构造一个带标题的分组容器。"""
     box = QGroupBox(title)
-    box.setStyleSheet("""
-        QGroupBox {
-            border: 1px solid #C8D8E8;
-            border-radius: 6px;
-            margin-top: 10px;
-            padding: 8px 8px 6px 8px;
-            background-color: #F4F9FE;
-            font-weight: bold;
-            color: #2A5F9E;
-        }
-        QGroupBox::title {
-            subcontrol-origin: margin;
-            left: 8px;
-            padding: 0 4px;
-            background: transparent;
-        }
-    """)
     inner = QVBoxLayout(box)
     inner.setSpacing(6)
     return box, inner
@@ -43,17 +27,6 @@ class BackupSection(QGroupBox):
     """备份设置区，独立成块方便复用。"""
     def __init__(self, settings):
         super().__init__('定时备份')
-        self.setStyleSheet("""
-            QGroupBox {
-                border: 1px solid #C8D8E8; border-radius: 6px;
-                margin-top: 10px; padding: 8px 8px 6px 8px;
-                background-color: #F4F9FE;
-                font-weight: bold; color: #2A5F9E;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin; left: 8px; padding: 0 4px; background: transparent;
-            }
-        """)
         form = QFormLayout(self)
         form.setSpacing(6)
 
@@ -93,6 +66,7 @@ class BackupSection(QGroupBox):
 class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None, *, parent_app=None):
         super().__init__(parent)
+        self.setWindowIcon(toolbar_icon('settings'))
         self.setWindowTitle('设置')
         self.setMinimumWidth(400)
         self.settings = settings.copy() if settings else {}
@@ -112,7 +86,7 @@ class SettingsDialog(QDialog):
         inner.addWidget(self.trigger_combo)
 
         self.mouse_info = QLabel('  呼出方式：鼠标中键点击')
-        self.mouse_info.setStyleSheet('color: #666; font-size: 9pt;')
+        self.mouse_info.setObjectName('helperText')
         inner.addWidget(self.mouse_info)
 
         self.key_widget = QWidget()
@@ -190,22 +164,9 @@ class SettingsDialog(QDialog):
         self.backup_section = BackupSection(self.settings)
         layout.addWidget(self.backup_section)
 
-        # ---- 数据管理（原导出/导入/清理） --------------------------------
-        box, inner = _section('数据管理')
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        self.export_btn = QPushButton('导出数据')
-        self.export_btn.clicked.connect(self._do_export)
-        row.addWidget(self.export_btn)
-        self.import_btn = QPushButton('导入数据')
-        self.import_btn.clicked.connect(self._do_import)
-        row.addWidget(self.import_btn)
-        self.clean_btn = QPushButton('清理未用文件')
-        self.clean_btn.clicked.connect(self._do_clean)
-        row.addWidget(self.clean_btn)
-        row.addStretch()
-        inner.addLayout(row)
-        layout.addWidget(box)
+        manage = QPushButton('打开数据管理…')
+        manage.clicked.connect(self._open_data_management)
+        layout.addWidget(manage)
 
         layout.addStretch()
 
@@ -219,19 +180,27 @@ class SettingsDialog(QDialog):
         self._on_trigger_type_changed(self.trigger_combo.currentText())
         self._on_dock_pos_changed(self.dock_pos_combo.currentText())
 
-    # ---- 数据管理按钮回调（转调主窗口） -----------------------------
-
-    def _do_export(self):
-        if self.parent_app:
-            self.parent_app.export_data()
-
-    def _do_import(self):
-        if self.parent_app:
-            self.parent_app.import_data()
-
-    def _do_clean(self):
-        if self.parent_app:
-            self.parent_app._clean_unused_files()
+    def _open_data_management(self):
+        if self.parent_app is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowIcon(toolbar_icon('data'))
+        dialog.setWindowTitle('数据管理')
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('JSON 导出仅包含话术和设置，迁移附件时还需复制 media_files 文件夹。'))
+        for title, callback in (
+            ('导出话术 JSON…', self.parent_app.export_data),
+            ('导入话术 JSON…', self.parent_app.import_data),
+            ('清理未引用附件…', self.parent_app._clean_unused_files),
+        ):
+            button = QPushButton(title)
+            button.clicked.connect(callback)
+            layout.addWidget(button)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec()
+        dialog.deleteLater()
 
     # ---- 视图联动 -----------------------------------------------------
 

@@ -50,7 +50,8 @@ def test_quick_select_splitter_keeps_both_panels_and_uses_main_background(qapp):
     popup.main_splitter.setSizes([10_000, 0])
     qapp.processEvents()
     assert popup.main_splitter.sizes()[1] >= 220
-    assert 'rgb(232, 242, 252)' in popup.styleSheet()
+    from widgets.theme import CANVAS
+    assert popup.palette().window().color().name() == CANVAS
 
     popup.close()
     popup.deleteLater()
@@ -85,3 +86,31 @@ def test_quick_select_searches_all_groups_and_sends_result_group(qapp):
     popup._send_entry(result)
     qapp.processEvents()
     assert parent.paste_calls[0][0] == '<p>退款进度</p>'
+
+
+def test_keyboard_navigation_composition_and_escape(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QInputMethodEvent
+    from PyQt6.QtTest import QTest
+
+    parent = FakeParent()
+    parent.data = {'默认组': [{'html_content': text, 'tags': []} for text in ['第一条', '第二条']]}
+    popup = QuickSelectPopup(parent)
+    popup.show()
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Down)
+    assert popup.entry_list.currentRow() == 1
+    qapp.sendEvent(popup.search_edit, QInputMethodEvent('ce', []))
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert not parent.paste_calls
+    qapp.sendEvent(popup.search_edit, QInputMethodEvent('', []))
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Return)
+    qapp.processEvents()
+    assert [call[0] for call in parent.paste_calls] == ['第二条']
+    popup.show()
+    popup.search_edit.setText('找不到')
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Return)
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert not popup.isVisible()
+    assert len(parent.paste_calls) == 1

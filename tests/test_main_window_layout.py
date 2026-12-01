@@ -95,3 +95,205 @@ def test_search_matches_chinese_text_beyond_preview_in_all_windows(qapp):
         assert results.count() == 1
         assert results.item(0).text().endswith('甲...')
     assert len(floating._collect_results()) == 1
+
+
+def test_add_in_search_retries_same_draft_and_preserves_filter(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+    import main_window
+
+    window = LayoutOnlyWindow()
+    window.settings = {}
+    window.group_order = ['一组']
+    window.data = {'一组': [{'html_content': '旧内容', 'tags': []}]}
+    window.refresh_group_list()
+    window.search_edit.setText('新内容')
+    assert window.entry_list.count() == 0
+    assert window.empty_label.text() == '没有找到匹配的话术'
+    outcomes = iter([False, True])
+    attempts = []
+
+    def save(data, order, settings):
+        attempts.append(data['一组'][-1]['html_content'])
+        assert len(window.data['一组']) == 1
+        return next(outcomes)
+
+    class Draft:
+        DialogCode = QDialog.DialogCode
+
+        def __init__(self, **kwargs):
+            self.attempt = 0
+
+        def exec(self):
+            self.attempt += 1
+            return self.DialogCode.Accepted
+
+        def get_html_content(self):
+            return f'新内容{self.attempt}'
+
+        def get_tags(self):
+            return []
+
+    monkeypatch.setattr(main_window, 'RichHuashuEditDialog', Draft)
+    monkeypatch.setattr(window, '_save_document', save)
+    window.add_entry()
+    assert attempts == ['新内容1', '新内容2']
+    assert window.search_edit.text() == '新内容'
+    assert window.entry_list.count() == 1
+    assert '新内容2' in window.entry_list.currentItem().text()
+    assert window.move_up_btn.isEnabled()
+    assert not window.move_down_btn.isEnabled()
+
+
+def test_drop_preserves_visible_order_and_failure_keeps_original(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QPointF
+
+    window = LayoutOnlyWindow()
+    window.settings = {}
+    window.group_order = ['A', 'B', 'C']
+    original = {g: [{'html_content': f'条目{n}', 'tags': []} for n in nums]
+                for g, nums in zip(window.group_order, [[1, 2, 3], [4], []])}
+    window.data = original
+    window.refresh_group_list()
+    window.search_edit.setText('条目')
+    for row in (3, 2, 0):
+        window.entry_list.item(row).setSelected(True)
+    target = window.group_list.visualItemRect(window.group_list.item(2)).center()
+    decisions = []
+    event = SimpleNamespace(source=lambda: window.entry_list, position=lambda: QPointF(target),
+                            accept=lambda: decisions.append(True), ignore=lambda: decisions.append(False))
+    outcomes = iter([False, True])
+    monkeypatch.setattr(window, '_save_document', lambda *args: next(outcomes))
+    window._group_drop_event(event)
+    assert window.data is original
+    assert len(window.entry_list.selectedItems()) == 3
+    window._group_drop_event(event)
+    assert decisions == [False, True]
+    assert [e['html_content'] for e in window.data['C']] == ['条目1', '条目3', '条目4']
+    assert [e['html_content'] for e in window.data['A']] == ['条目2']
+    assert window.data['B'] == []
+
+
+def test_dock_search_stops_at_display_limit(qapp, monkeypatch):
+    import widgets.search_widget as search
+
+    window = LayoutOnlyWindow()
+    window.group_order = ['A']
+    window.data = {'A': [{'html_content': str(i), 'tags': []} for i in range(100)]}
+    floating = search.FloatingSearchWidget(window)
+    visited = []
+    def preview(html):
+        visited.append(html)
+        return html
+    monkeypatch.setattr(search, 'extract_preview', preview)
+    assert floating._collect_results(0) == []
+    assert len(floating._collect_results(15)) == len(visited) == 15
+
+
+def test_title_bar_paints_light_background(qapp):
+    window = LayoutOnlyWindow()
+    from widgets.theme import TINT
+    image = window.title_bar.grab().toImage()
+    assert image.pixelColor(image.width() // 2, 2).name() == TINT
+
+def test_theme_reaches_main_list_and_dialog_controls(qapp):
+    from PyQt6.QtGui import QPalette
+    from PyQt6.QtWidgets import QInputDialog, QLineEdit
+    from widgets.settings_dialog import SettingsDialog
+    from widgets.theme import CANVAS, SURFACE, SELECTED, INK
+
+    window = LayoutOnlyWindow()
+    settings = SettingsDialog({}, window)
+    group_dialog = QInputDialog(window)
+    group_dialog.setInputMode(QInputDialog.InputMode.TextInput)
+    for dialog in (group_dialog, settings):
+        dialog.ensurePolished()
+        assert dialog.palette().window().color().name() == CANVAS
+    for control in (window.search_edit, group_dialog.findChild(QLineEdit), settings.dock_width_spin):
+        control.ensurePolished()
+        palette = control.palette()
+        assert palette.base().color().name() == SURFACE
+        assert palette.color(QPalette.ColorRole.Highlight).name() == SELECTED
+        assert palette.color(QPalette.ColorRole.HighlightedText).name() == INK
+
+
+def test_native_dialog_caption_matches_title_bar(qapp, monkeypatch):
+    import ctypes
+    import sys
+    import pytest
+    from PyQt6.QtGui import QColor
+    from PyQt6.QtWidgets import QInputDialog
+    from widgets.theme import TINT, INK
+
+    if (sys.platform != 'win32' or sys.getwindowsversion().build < 22000
+            or qapp.platformName() != 'windows'):
+        pytest.skip('需要支持原生标题栏配色的 Windows 桌面')
+    calls = []
+    set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+
+    def record(hwnd, attribute, pointer, size):
+        result = set_attribute(hwnd, attribute, pointer, size)
+        value = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value
+        color = QColor(value & 255, (value >> 8) & 255, (value >> 16) & 255)
+        calls.append((attribute, color.name(), result))
+        return result
+
+    monkeypatch.setattr(ctypes.windll.dwmapi, 'DwmSetWindowAttribute', record)
+    dialog = QInputDialog()
+    try:
+        dialog.show()
+        qapp.processEvents()
+        assert calls == [(35, TINT, 0), (36, INK, 0)]
+    finally:
+        dialog.close()
+
+
+def test_home_toolbar_icons_and_window_identity(qapp):
+    from PyQt6.QtWidgets import QLabel
+    from widgets.settings_dialog import SettingsDialog
+
+    window = LayoutOnlyWindow()
+    assert not window.windowIcon().isNull()
+    assert not window.title_bar.icon_label.pixmap().isNull()
+    settings = SettingsDialog({}, window)
+    assert settings.windowIcon().cacheKey() == window.settings_btn.icon().cacheKey()
+    assert settings.windowIcon().cacheKey() != window.windowIcon().cacheKey()
+    assert not any(label.text() == '分组' for label in window.findChildren(QLabel))
+    images = []
+    for button, name in ((window.add_group_btn, '新建分组'), (window.add_entry_btn, '新建话术'),
+                         (window.settings_btn, '设置')):
+        assert button.text() == ''
+        assert button.toolTip() == button.accessibleName() == name
+        image = button.icon().pixmap(36, 36).toImage()
+        assert not image.isNull()
+        assert any(image.pixelColor(x, y).alpha() for x in range(36) for y in range(36))
+        assert image not in images
+        images.append(image)
+
+
+def test_new_group_dialog_uses_chinese_buttons(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QDialogButtonBox
+
+    monkeypatch.chdir(tmp_path)
+    window = LayoutOnlyWindow()
+    window.data, window.settings, window.group_order = {}, {}, []
+    buttons = []
+    def finish_dialog():
+        dialog = qapp.activeModalWidget()
+        box = dialog.findChild(QDialogButtonBox)
+        ok = box.button(QDialogButtonBox.StandardButton.Ok)
+        cancel = box.button(QDialogButtonBox.StandardButton.Cancel)
+        buttons.extend([ok.text(), cancel.text()])
+        if window.group_order:
+            cancel.click()
+        else:
+            dialog.setTextValue('示例分组')
+            ok.click()
+
+    QTimer.singleShot(0, finish_dialog)
+    window.add_group_btn.click()
+    QTimer.singleShot(0, finish_dialog)
+    window.rename_group()
+    assert buttons == ['确定', '取消'] * 2
+    assert window.group_order == ['示例分组']
