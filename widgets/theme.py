@@ -167,7 +167,3 @@ def apply_theme(app, theme_name='light', font_size=None):
         if _CAPTION_FILTER is None:
             _CAPTION_FILTER = _DialogCaptionFilter(app)
             app.installEventFilter(_CAPTION_FILTER)
-
-
-def apply_light_theme(app):
-    apply_theme(app, 'light')

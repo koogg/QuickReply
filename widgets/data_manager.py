@@ -36,6 +36,25 @@ MEDIA_REFERENCE_RE = re.compile(
 )
 
 
+LOCAL_SETTINGS = frozenset({
+    'trigger_type', 'trigger_key', 'double_key',
+    'dock_enabled', 'dock_position', 'dock_width', 'dock_hotkey',
+    'floating_search_enabled', 'startup_enabled',
+    'backup_enabled', 'backup_time', 'backup_keep', 'window_geometry',
+})
+
+
+def _merge_imported_settings(current, incoming):
+    preserved = LOCAL_SETTINGS
+    if any(current.get(key) for key in KEY_FIELDS):
+        preserved = preserved | {'ai_base_url'}
+    return {
+        **current,
+        **{key: value for key, value in strip_credentials(incoming or {}).items()
+           if key not in preserved},
+    }
+
+
 class DataManagerMixin:
     """数据持久化、备份调度、导入导出、文件清理。
 
@@ -181,10 +200,6 @@ class DataManagerMixin:
 
     # ---- 导入 / 导出 --------------------------------------------------
 
-    @staticmethod
-    def _sanitize_settings_for_export(settings):
-        return strip_credentials(settings or {})
-
     def export_data(self):
         path, _ = QFileDialog.getSaveFileName(
             self, '导出数据', '', 'JSON文件 (*.json)')
@@ -192,7 +207,7 @@ class DataManagerMixin:
             try:
                 document = build_document(
                     self.data, self.group_order,
-                    self._sanitize_settings_for_export(self.settings),
+                    strip_credentials(self.settings),
                 )
                 atomic_write_json(path, document)
                 QMessageBox.information(self, '导出成功', f'数据已导出到 {path}')
@@ -224,7 +239,6 @@ class DataManagerMixin:
                 previous_write_blocked = getattr(
                     self, '_data_write_blocked', False
                 )
-                new_settings = dict(self.settings)
                 self.data, self.group_order, _ = merge_imported_groups(
                     self.data,
                     self.group_order,
@@ -232,20 +246,7 @@ class DataManagerMixin:
                     imported_order,
                     conflict_strategy,
                 )
-                imported_settings = obj.get('settings', {})
-                runtime_keys = {
-                    'trigger_type', 'trigger_key', 'double_key',
-                    'dock_enabled', 'dock_position', 'dock_width', 'dock_hotkey',
-                    'floating_search_enabled', 'startup_enabled',
-                    'backup_enabled', 'backup_time', 'backup_keep',
-                    'window_geometry',
-                }
-                if any(self.settings.get(key) for key in KEY_FIELDS):
-                    runtime_keys.add('ai_base_url')
-                for k, v in strip_credentials(imported_settings).items():
-                    if k not in runtime_keys:
-                        new_settings[k] = v
-                self.settings = new_settings
+                self.settings = _merge_imported_settings(self.settings, obj['settings'])
                 self._data_write_blocked = False
                 if not self.save_data():
                     self.data = previous_data
@@ -283,7 +284,7 @@ class DataManagerMixin:
         try:
             document = build_document(
                 self.data, self.group_order,
-                self._sanitize_settings_for_export(self.settings),
+                self.settings,
             )
             media_count = export_backup_zip(path, document, MEDIA_BASE_DIR)
             QMessageBox.information(
@@ -317,23 +318,9 @@ class DataManagerMixin:
             merged_data, merged_order, imported_settings, conflicts, copied = import_backup_zip(
                 path, self.data, self.group_order, MEDIA_BASE_DIR, conflict_strategy,
             )
-            new_settings = dict(self.settings)
-            runtime_keys = {
-                'trigger_type', 'trigger_key', 'double_key',
-                'dock_enabled', 'dock_position', 'dock_width', 'dock_hotkey',
-                'floating_search_enabled', 'startup_enabled',
-                'backup_enabled', 'backup_time', 'backup_keep',
-                'window_geometry',
-            }
-            if any(self.settings.get(key) for key in KEY_FIELDS):
-                runtime_keys.add('ai_base_url')
-            for k, v in strip_credentials(imported_settings or {}).items():
-                if k not in runtime_keys:
-                    new_settings[k] = v
-
             self.data = merged_data
             self.group_order = merged_order
-            self.settings = new_settings
+            self.settings = _merge_imported_settings(self.settings, imported_settings)
             self._data_write_blocked = False
             if not self.save_data():
                 self.data = previous_data

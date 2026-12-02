@@ -10,7 +10,7 @@ from services.ai_assistant import (
     request_ai_reply,
 )
 from services.stats_service import clear_usage_stats, record_daily_send, summarize_usage
-from widgets.data_manager import DataManagerMixin
+from services.ai_credentials import strip_credentials
 from widgets.settings_dialog import SettingsDialog
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
 
@@ -92,7 +92,7 @@ def test_local_recall_and_mocked_ai_request():
 
 
 def test_export_sanitizes_api_key_and_dialogs_render(qapp):
-    sanitized = DataManagerMixin._sanitize_settings_for_export({
+    sanitized = strip_credentials({
         'theme': 'dark',
         'ai_api_key': 'sk-must-not-export',
         'ai_api_key_dpapi': 'must-not-export-either',

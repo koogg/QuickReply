@@ -10,9 +10,9 @@ from PyQt6.QtWidgets import (
 from widgets.app_ui import toolbar_icon
 from config import MENU_PREVIEW_LENGTH
 from services.group_tree import format_group_display
-from widgets.entry_delegate import EntryDelegate
+from widgets.entry_delegate import EntryDelegate, make_entry_list_item
 from widgets.theme import SEARCH_HINT
-from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms, search_match_excerpt
+from utils import iter_matching_entries, split_search_terms
 from services.window_activation import get_focused_window
 
 
@@ -150,56 +150,15 @@ class QuickSelectPopup(QWidget):
             scope = '全部分组 · 搜索结果' if filter_text else (self._current_group() or '全部分组')
         self.scope_label.setText(scope)
         self.scope_label.setToolTip(scope)
-        matched = []
-        for group in groups:
-            if group not in self.parent_app.data:
-                continue
-            for i, entry in enumerate(self.parent_app.data[group]):
-                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
-                    continue
-                plain = extract_preview(entry.get('html_content', ''))
-                if not entry_matches(entry, filter_text, plain=plain):
-                    continue
-                matched.append((group, i, entry, plain))
-
-        if favorites_only:
-            matched.sort(
-                key=lambda item: (
-                    bool(item[2].get('pinned')),
-                    int(item[2].get('use_count', 0) or 0),
-                    item[2].get('last_used_at', ''),
-                ),
-                reverse=True,
-            )
-
         show_group = bool(filter_text or favorites_only)
         terms = split_search_terms(filter_text)
-        for row_idx, (group, i, entry, plain) in enumerate(matched):
-            title = (entry.get('title', '') or '').strip()
-            preview = truncate_preview(title if title else plain, MENU_PREVIEW_LENGTH)
-            tags = entry.get('tags', [])
-            li = QListWidgetItem(
-                make_entry_label(
-                    preview,
-                    group, tags, show_group=show_group
-                )
-            )
-            li.setData(Qt.ItemDataRole.UserRole, i)
-            li.setData(self.ENTRY_GROUP_ROLE, group)
-            details = ([group] if show_group else []) + [f'#{tag}' for tag in tags]
-            excerpt = search_match_excerpt(plain, preview, terms)
-            if excerpt:
-                details.insert(0, excerpt)
-            li.setData(EntryDelegate.PREVIEW, preview)
-            li.setData(EntryDelegate.DETAILS, '  '.join(details))
-            li.setData(EntryDelegate.COLOR, entry.get('color', ''))
-            li.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
-            li.setData(EntryDelegate.USE_COUNT, int(entry.get('use_count', 0) or 0))
-            li.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
-            if row_idx < 9:
-                li.setData(EntryDelegate.INDEX_PREFIX, f'{row_idx + 1}. ')
-            li.setToolTip(entry.get('html_content', ''))
-            self.entry_list.addItem(li)
+        matches = iter_matching_entries(self.parent_app.data, groups, filter_text,
+                                        favorites_only=favorites_only)
+        for row, match in enumerate(matches):
+            self.entry_list.addItem(make_entry_list_item(
+                match, terms, MENU_PREVIEW_LENGTH,
+                group_role=self.ENTRY_GROUP_ROLE, show_group=show_group, row=row,
+            ))
         self.entry_list.setCurrentRow(0)
         self.entry_list.blockSignals(False)
         empty = self.entry_list.count() == 0

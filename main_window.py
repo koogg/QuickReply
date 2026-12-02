@@ -15,9 +15,7 @@ from PyQt6.QtGui import QAction, QIcon
 
 from config import APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH
 from utils import (
-    extract_preview, truncate_preview, entry_matches, make_entry_label,
-    invalidate_entry_pinyin_cache, record_entry_usage,
-    split_search_terms, search_match_excerpt, logger
+    invalidate_entry_pinyin_cache, iter_matching_entries, logger, record_entry_usage, split_search_terms,
 )
 from listeners.hotkey_listener import HotKeyListenerThread
 from services.group_tree import (
@@ -28,7 +26,7 @@ from services.group_tree import (
 )
 from services.stats_service import clear_usage_stats, record_daily_send
 from widgets.app_ui import toolbar_icon
-from widgets.entry_delegate import EntryDelegate
+from widgets.entry_delegate import EntryDelegate, make_entry_list_item
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
 from widgets.theme import SEARCH_HINT, apply_theme
 from widgets.editor import RichHuashuEditDialog
@@ -441,54 +439,13 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.entry_list.clear()
         current_group = self.get_current_group()
         groups = self.group_order if (filter_text or favorites_only) else [current_group]
-        matched = []
-        for group in groups:
-            if group not in self.data:
-                continue
-            for i, entry in enumerate(self.data[group]):
-                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
-                    continue
-                html = entry.get('html_content', '')
-                plain = extract_preview(html)
-                if not entry_matches(entry, filter_text, plain=plain):
-                    continue
-                matched.append((group, i, entry, plain))
-        if favorites_only:
-            matched.sort(
-                key=lambda item: (
-                    bool(item[2].get('pinned')),
-                    int(item[2].get('use_count', 0) or 0),
-                    item[2].get('last_used_at', ''),
-                ),
-                reverse=True,
-            )
+        show_group = bool(filter_text or favorites_only)
         terms = split_search_terms(filter_text)
-        for group, i, entry, plain in matched:
-            html = entry.get('html_content', '')
-            preview = truncate_preview((entry.get('title') or '').strip() or plain, LIST_PREVIEW_LENGTH)
-            show_group = bool(filter_text or favorites_only)
-            item = QListWidgetItem(make_entry_label(
-                preview,
-                group, entry.get('tags', []),
-                show_group=show_group,
+        for match in iter_matching_entries(self.data, groups, filter_text, favorites_only=favorites_only):
+            self.entry_list.addItem(make_entry_list_item(
+                match, terms, LIST_PREVIEW_LENGTH,
+                group_role=self.ENTRY_GROUP_ROLE, show_group=show_group, show_usage=True,
             ))
-            item.setData(Qt.ItemDataRole.UserRole, i)
-            item.setData(self.ENTRY_GROUP_ROLE, group)
-            use_count = int(entry.get('use_count', 0) or 0)
-            details = ([group] if show_group else []) + [f'#{tag}' for tag in entry.get('tags', [])]
-            if use_count > 0:
-                details.append(f'已用{use_count}次')
-            excerpt = search_match_excerpt(plain, preview, terms)
-            if excerpt:
-                details.insert(0, excerpt)
-            item.setData(EntryDelegate.PREVIEW, preview)
-            item.setData(EntryDelegate.DETAILS, '  '.join(details))
-            item.setData(EntryDelegate.COLOR, entry.get('color', ''))
-            item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
-            item.setData(EntryDelegate.USE_COUNT, use_count)
-            item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
-            item.setToolTip(html)
-            self.entry_list.addItem(item)
         self.entry_list.blockSignals(False)
         empty = self.entry_list.count() == 0
         self.empty_label.setText(
@@ -503,12 +460,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def _on_search_text_changed(self, text):
         self.refresh_entry_list(text.strip().lower())
 
-    def _group_name_dialog(self, old_name=None):
+    def _group_name_dialog(self, old_name):
         dialog = QInputDialog(self)
-        dialog.setWindowTitle('添加分组' if old_name is None else '重命名分组')
-        dialog.setWindowIcon(toolbar_icon('group' if old_name is None else 'rename'))
-        dialog.setLabelText('分组名称:' if old_name is None else '新名称:')
-        dialog.setTextValue(old_name or '')
+        dialog.setWindowTitle('重命名分组')
+        dialog.setWindowIcon(toolbar_icon('rename'))
+        dialog.setLabelText('新名称:')
+        dialog.setTextValue(old_name)
         accepted = dialog.exec() == QInputDialog.DialogCode.Accepted
         name = dialog.textValue()
         dialog.deleteLater()

@@ -190,7 +190,7 @@ def test_dock_search_stops_at_display_limit(qapp, monkeypatch):
     def preview(html):
         visited.append(html)
         return html
-    monkeypatch.setattr(search, 'extract_preview', preview)
+    monkeypatch.setattr('utils.extract_preview', preview)
     assert floating._collect_results(0) == []
     assert len(floating._collect_results(15)) == len(visited) == 15
 

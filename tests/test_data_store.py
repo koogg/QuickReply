@@ -18,6 +18,22 @@ from services.data_store import (
 from widgets import data_manager
 
 
+def test_imported_settings_preserve_local_keys_and_their_endpoint():
+    incoming = {
+        'theme': 'dark', 'dock_enabled': True, 'ai_base_url': 'https://incoming.example/v1',
+        'ai_api_key': 'ignored', 'ai_api_key_dpapi': 'ignored',
+    }
+    current = {
+        'dock_enabled': False, 'ai_base_url': 'https://local.example/v1',
+        'ai_api_key_dpapi': 'local-credential',
+    }
+    assert data_manager._merge_imported_settings(current, incoming) == {**current, 'theme': 'dark'}
+    assert data_manager._merge_imported_settings({}, incoming) == {
+        'theme': 'dark', 'ai_base_url': 'https://incoming.example/v1',
+    }
+    assert 'theme' not in current
+
+
 def test_migrate_legacy_api_key_and_redact_backups(tmp_path, monkeypatch):
     from services import ai_credentials as credentials
 

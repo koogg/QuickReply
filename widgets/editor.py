@@ -4,7 +4,6 @@ import re
 import shutil
 import uuid
 
-from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QIcon, QImageReader, QPixmap, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,

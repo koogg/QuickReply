@@ -1,6 +1,26 @@
 import utils
 
 
+def test_shared_search_preserves_group_indexes_and_favorite_order():
+    data = {
+        '售前': [{'html_content': '退款'}, {'html_content': '退款', 'use_count': 5}],
+        '售后': [
+            {'html_content': '退款', 'pinned': True},
+            {'html_content': '退款', 'use_count': 5, 'last_used_at': '2026-12-02'},
+            {'html_content': '发货', 'pinned': True},
+        ],
+    }
+    groups = ['售前', '缺失', '售后']
+    matches = utils.iter_matching_entries(data, groups, '退款')
+    assert [(group, index) for group, index, _, _ in matches] == [
+        ('售前', 0), ('售前', 1), ('售后', 0), ('售后', 1),
+    ]
+    favorites = utils.iter_matching_entries(data, groups, '退款', favorites_only=True)
+    assert [(group, index) for group, index, _, _ in favorites] == [
+        ('售后', 0), ('售后', 1), ('售前', 1),
+    ]
+
+
 def test_extract_preview_converts_html_and_truncates():
     assert utils.extract_preview('<p>你好<br>世界</p>', 4) == '你好 世...'
 

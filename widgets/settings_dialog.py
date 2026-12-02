@@ -1,7 +1,7 @@
 from PyQt6.QtCore import Qt, QSize, QTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
-    QDialogButtonBox, QWidget, QSpinBox, QGroupBox, QFormLayout,
+    QDialogButtonBox, QWidget, QSpinBox, QGroupBox,
     QPushButton, QTimeEdit, QLineEdit, QMessageBox, QScrollArea, QFrame,
     QPlainTextEdit, QTabWidget
 )

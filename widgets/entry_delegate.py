@@ -2,7 +2,35 @@ from PyQt6.QtCore import Qt, QSize, QRect
 from PyQt6.QtGui import QColor, QFontMetrics
 
 from widgets.theme import current_theme_colors
-from PyQt6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PyQt6.QtWidgets import QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from utils import get_entry_preview, make_entry_label, search_match_excerpt
+
+
+def make_entry_list_item(match, terms, preview_length, *, group_role, show_group,
+                         row=None, show_usage=False):
+    group, index, entry, plain = match
+    preview = get_entry_preview(entry, preview_length, plain=plain)
+    tags = entry.get('tags', [])
+    item = QListWidgetItem(make_entry_label(preview, group, tags, show_group=show_group))
+    details = ([group] if show_group else []) + [f'#{tag}' for tag in tags]
+    if show_usage:
+        count = int(entry.get('use_count', 0) or 0)
+        if count > 0:
+            details.append(f'已用{count}次')
+    excerpt = search_match_excerpt(plain, preview, terms)
+    if excerpt:
+        details.insert(0, excerpt)
+    item.setData(Qt.ItemDataRole.UserRole, index)
+    item.setData(group_role, group)
+    item.setData(EntryDelegate.PREVIEW, preview)
+    item.setData(EntryDelegate.DETAILS, '  '.join(details))
+    item.setData(EntryDelegate.COLOR, entry.get('color', ''))
+    item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
+    item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
+    if row is not None and row < 9:
+        item.setData(EntryDelegate.INDEX_PREFIX, f'{row + 1}. ')
+    item.setToolTip(entry.get('html_content', ''))
+    return item
 
 
 def _find_highlight_spans(text, terms):
@@ -76,7 +104,6 @@ class EntryDelegate(QStyledItemDelegate):
     DETAILS = Qt.ItemDataRole.UserRole + 4
     COLOR = Qt.ItemDataRole.UserRole + 5
     PINNED = Qt.ItemDataRole.UserRole + 6
-    USE_COUNT = Qt.ItemDataRole.UserRole + 7
     HIGHLIGHT_TERMS = Qt.ItemDataRole.UserRole + 8
     INDEX_PREFIX = Qt.ItemDataRole.UserRole + 9
 

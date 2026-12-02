@@ -1,10 +1,11 @@
 import os
+from itertools import islice
 
 from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
-    QListWidget, QListWidgetItem, QApplication, QComboBox, QPushButton, QLabel
+    QListWidget, QApplication, QComboBox, QPushButton, QLabel
 )
 
 from widgets.app_ui import toolbar_icon
@@ -13,8 +14,8 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms, search_match_excerpt
-from widgets.entry_delegate import EntryDelegate
+from utils import get_entry_preview, iter_matching_entries, make_entry_label, split_search_terms
+from widgets.entry_delegate import EntryDelegate, make_entry_list_item
 from widgets.theme import SEARCH_HINT
 from services.group_tree import format_group_display
 from services.process_matcher import get_window_process_name, matches_process_filter
@@ -362,43 +363,16 @@ class FloatingSearchWidget(QWidget):
             self._show_menu_results()
 
     def _collect_results(self, limit=None, *, group_filter=None):
-        results = []
         if limit is not None and limit <= 0:
-            return results
-        favorites_only = (group_filter == '__favorites__')
+            return []
+        favorites_only = group_filter == '__favorites__'
         if group_filter and not favorites_only and not self.pending_search_text:
             groups = [group_filter]
         else:
             groups = self.parent_app.group_order
-        for group_name in groups:
-            if group_name not in self.parent_app.data:
-                continue
-            for i, entry in enumerate(self.parent_app.data[group_name]):
-                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
-                    continue
-                plain_text_raw = extract_preview(entry.get('html_content', ''))
-                if not entry_matches(entry, self.pending_search_text,
-                                     plain=plain_text_raw):
-                    continue
-                tags_list = entry.get('tags', [])
-                title = (entry.get('title', '') or '').strip()
-                preview = truncate_preview(title if title else plain_text_raw, MENU_PREVIEW_LENGTH)
-                results.append({'group': group_name, 'index': i, 'data': entry,
-                                'preview': preview, 'plain': plain_text_raw, 'tags': tags_list})
-                if limit is not None and not favorites_only and len(results) >= limit:
-                    return results
-        if favorites_only:
-            results.sort(
-                key=lambda r: (
-                    bool(r['data'].get('pinned')),
-                    int(r['data'].get('use_count', 0) or 0),
-                    r['data'].get('last_used_at', ''),
-                ),
-                reverse=True,
-            )
-            if limit is not None:
-                results = results[:limit]
-        return results
+        matches = iter_matching_entries(self.parent_app.data, groups, self.pending_search_text,
+                                        favorites_only=favorites_only)
+        return list(islice(matches, limit))
 
     def _refresh_result_list(self):
         group_filter = self.group_combo.currentData() if hasattr(self, 'group_combo') else ''
@@ -408,26 +382,11 @@ class FloatingSearchWidget(QWidget):
         show_group = bool(self.pending_search_text or not group_filter or group_filter == '__favorites__')
         self.result_list.blockSignals(True)
         self.result_list.clear()
-        for row_idx, r in enumerate(results):
-            entry = r['data']
-            item = QListWidgetItem(
-                make_entry_label(r['preview'], r['group'], r['tags'],
-                                 show_group=show_group))
-            item.setData(Qt.ItemDataRole.UserRole, r['index'])
-            item.setData(Qt.ItemDataRole.UserRole + 1, r['group'])
-            details = ([r['group']] if show_group else []) + [f'#{tag}' for tag in r['tags']]
-            excerpt = search_match_excerpt(r['plain'], r['preview'], terms)
-            if excerpt:
-                details.insert(0, excerpt)
-            item.setData(EntryDelegate.PREVIEW, r['preview'])
-            item.setData(EntryDelegate.DETAILS, '  '.join(details))
-            item.setData(EntryDelegate.COLOR, entry.get('color', ''))
-            item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
-            item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
-            if row_idx < 9:
-                item.setData(EntryDelegate.INDEX_PREFIX, f'{row_idx + 1}. ')
-            item.setToolTip(entry.get('html_content', ''))
-            self.result_list.addItem(item)
+        for row, match in enumerate(results):
+            self.result_list.addItem(make_entry_list_item(
+                match, terms, MENU_PREVIEW_LENGTH,
+                group_role=Qt.ItemDataRole.UserRole + 1, show_group=show_group, row=row,
+            ))
         self.result_list.blockSignals(False)
         self.scope_label.setText('常用话术搜索' if group_filter == '__favorites__' else '全部分组搜索')
         self.scope_label.setVisible(bool(self.pending_search_text))
@@ -451,11 +410,12 @@ class FloatingSearchWidget(QWidget):
             self.results_menu.close()
             self.results_menu.deleteLater()
         self.results_menu = QMenu(self)
-        for r in results:
+        for group, index, entry, plain in results:
+            preview = get_entry_preview(entry, MENU_PREVIEW_LENGTH, plain=plain)
             action = self.results_menu.addAction(
-                make_entry_label(r['preview'], r['group'], r['tags'],
-                                 show_group=True))
-            action.setData((r['group'], r['index'], r['data'].get('html_content', '')))
+                make_entry_label(preview, group, entry.get('tags', []), show_group=True)
+            )
+            action.setData((group, index, entry.get('html_content', '')))
             action.triggered.connect(self._on_menu_selected)
         global_pos = self.mapToGlobal(QPoint(0, 0))
         menu_height = self.results_menu.sizeHint().height()

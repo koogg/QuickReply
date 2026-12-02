@@ -120,7 +120,7 @@ def get_pinyin_variants(text):
         return '', ''
 
 
-def get_entry_preview(entry, max_len=None):
+def get_entry_preview(entry, max_len=None, *, plain=None):
     """优先返回话术标题，无标题时提取 HTML 正文预览。"""
     if isinstance(entry, dict):
         title = entry.get('title', '')
@@ -130,7 +130,9 @@ def get_entry_preview(entry, max_len=None):
         html = entry.get('html_content', '')
     else:
         html = ''
-    return extract_preview(html, max_len=max_len)
+    if plain is None:
+        plain = extract_preview(html)
+    return plain if max_len is None else truncate_preview(plain, max_len)
 
 
 def record_entry_usage(entry):
@@ -223,6 +225,28 @@ def entry_matches(entry, term, *, plain=None):
         if not _token_matches_entry(token, lower, title_lower, tag_str, cache):
             return False
     return True
+
+
+def iter_matching_entries(data, groups, query, *, favorites_only=False):
+    """按分组顺序筛选，常用话术按置顶、次数、最近使用排序。"""
+    def matches():
+        for group in groups:
+            for index, entry in enumerate(data.get(group, ())):
+                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
+                    continue
+                plain = extract_preview(entry.get('html_content', ''))
+                if entry_matches(entry, query, plain=plain):
+                    yield group, index, entry, plain
+
+    if not favorites_only:
+        yield from matches()
+        return
+
+    def usage_order(match):
+        entry = match[2]
+        return bool(entry.get('pinned')), int(entry.get('use_count', 0) or 0), entry.get('last_used_at', '')
+
+    yield from sorted(matches(), key=usage_order, reverse=True)
 
 
 def search_match_excerpt(plain, preview, terms):
