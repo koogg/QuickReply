@@ -8,6 +8,7 @@
 """
 
 import argparse
+import io
 import os
 import shutil
 import subprocess
@@ -77,6 +78,10 @@ def build():
 
 
 def main():
+    # 构建日志被 CI 或脚本重定向时，输出编码可能无法表示中文。
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors='backslashreplace')
     ap = argparse.ArgumentParser()
     ap.add_argument('--clean', action='store_true', help='仅清理，不构建')
     args = ap.parse_args()
