@@ -72,14 +72,17 @@ def build_stylesheet(colors, font_size=None):
     font_rule = f"QListWidget, QMenu {{ font-size: {int(font_size)}pt; }}" if font_size else ''
     return f"""
     QWidget {{ font-family: 'Microsoft YaHei UI'; }}
-    QMainWindow, QDialog, QuickSelectPopup, HotkeyGroupPopup, FloatingSearchWidget {{ background: {c['CANVAS']}; color: {c['INK']}; }}
+    QMainWindow, QDialog, QuickSelectPopup, FloatingSearchWidget {{ background: {c['CANVAS']}; color: {c['INK']}; }}
     CustomTitleBar {{ background: {c['TINT']}; border-bottom: 1px solid {c['BORDER']}; }}
     CustomTitleBar QLabel {{ color: {c['INK']}; }}
-    CustomTitleBar QPushButton, QuickSelectPopup QPushButton, HotkeyGroupPopup QPushButton {{
+    CustomTitleBar QPushButton, QuickSelectPopup QPushButton {{
         background: transparent; color: {c['ACCENT']}; border: 1px solid transparent; padding: 0;
     }}
-    CustomTitleBar QPushButton:hover, QuickSelectPopup QPushButton:hover, HotkeyGroupPopup QPushButton:hover {{ background: {c['SELECTED']}; }}
+    CustomTitleBar QPushButton:hover, QuickSelectPopup QPushButton:hover {{ background: {c['SELECTED']}; }}
     QLabel#emptyState, QLabel#helperText {{ color: {c['MUTED']}; }}
+    QTabWidget::pane {{ border: 1px solid {c['BORDER']}; }}
+    QTabBar::tab {{ background: {c['CANVAS']}; color: {c['MUTED']}; padding: 6px 10px; }}
+    QTabBar::tab:selected {{ background: {c['SURFACE']}; color: {c['ACCENT']}; border-bottom: 2px solid {c['FOCUS']}; }}
     QGroupBox {{
         background: {c['SURFACE']}; border: 1px solid {c['BORDER']}; border-radius: 6px;
         margin-top: 10px; padding: 9px 8px 6px; font-weight: bold; color: {c['ACCENT']};
@@ -96,13 +99,13 @@ def build_stylesheet(colors, font_size=None):
     QPushButton:pressed, QPushButton:checked, QPushButton#primaryButton:enabled:hover,
     QPushButton:default:enabled:hover {{ background: {c['SELECTED']}; }}
     QPushButton:disabled {{ background: {c['CANVAS']}; color: {c['DISABLED']}; border-color: {c['BORDER']}; }}
-    QLineEdit, QTextEdit, QListWidget, QComboBox, QAbstractSpinBox {{
+    QLineEdit, QTextEdit, QPlainTextEdit, QListWidget, QComboBox, QAbstractSpinBox {{
         background: {c['SURFACE']}; color: {c['INK']}; border: 1px solid {c['BORDER']}; border-radius: 4px;
         selection-background-color: {c['SELECTED']}; selection-color: {c['INK']};
     }}
     QLineEdit, QComboBox, QAbstractSpinBox {{ padding: 4px 7px; }}
     QPushButton:focus, CustomTitleBar QPushButton:focus, QLineEdit:focus,
-    QComboBox:focus, QListWidget:focus, QTextEdit:focus, QAbstractSpinBox:focus {{
+    QComboBox:focus, QListWidget:focus, QTextEdit:focus, QPlainTextEdit:focus, QAbstractSpinBox:focus {{
         border-color: {c['FOCUS']};
     }}
     QListWidget::item {{ padding: 4px 7px; border-radius: 3px; }}

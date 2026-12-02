@@ -1,11 +1,17 @@
 """本机使用统计弹窗与“本地召回 + 自带模型”AI 辅助回复弹窗。"""
 
+import os
+from ctypes import windll
 from html import escape
+
+import win32gui
+import win32process
+from PyQt6.QtCore import Qt, QTimer
 
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QTextEdit, QMessageBox, QGroupBox, QGridLayout,
-    QComboBox, QPlainTextEdit,
+    QComboBox, QPlainTextEdit, QApplication,
 )
 
 from services.ai_assistant import (
@@ -13,6 +19,28 @@ from services.ai_assistant import (
     build_chat_messages, recall_relevant_entries,
 )
 from services.stats_service import summarize_usage
+from services.ai_credentials import CredentialError, read_api_key
+from widgets.app_ui import toolbar_icon
+from services.window_activation import get_focused_window
+from services.window_filters import is_shell_surface_window
+
+
+def _external_window_title(hwnd):
+    try:
+        if (hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd)
+                and win32process.GetWindowThreadProcessId(hwnd)[1] != os.getpid()
+                and not is_shell_surface_window(hwnd, win32gui)):
+            return win32gui.GetWindowText(hwnd).strip()
+    except win32gui.error:
+        pass
+    return ''
+
+
+def _window_owner(hwnd):
+    try:
+        return win32process.GetWindowThreadProcessId(hwnd)
+    except win32process.error:
+        return None
 
 
 class UsageStatsDialog(QDialog):
@@ -95,17 +123,30 @@ class AIReplyDialog(QDialog):
     """本地召回参考话术 + 自带 OpenAI 兼容模型生成回复草稿（不自动发送）。"""
 
     def __init__(self, data, group_order, settings, on_paste_text,
-                 *, target_hwnd=None, target_focus_hwnd=None, parent=None):
+                 *, target_hwnd=None, target_focus_hwnd=None,
+                 remembered_target=None, parent=None):
         super().__init__(parent)
         self.data = data
         self.group_order = group_order
         self.settings = settings or {}
         self.on_paste_text = on_paste_text
-        self.target_hwnd = target_hwnd
-        self.target_focus_hwnd = target_focus_hwnd
+        self.remembered_target = None
+        if remembered_target:
+            hwnd, focus, owner = remembered_target
+            if _external_window_title(hwnd) and _window_owner(hwnd) == owner:
+                self.remembered_target = remembered_target
+                target_hwnd, target_focus_hwnd = hwnd, focus
+        title = _external_window_title(target_hwnd)
+        self.target_hwnd = target_hwnd if title else None
+        self.target_focus_hwnd = target_focus_hwnd if title else None
+        self._target_timer = QTimer(self)
+        self._target_timer.setInterval(120)
+        self._target_timer.timeout.connect(self._capture_paste_target)
+        self.finished.connect(self._target_timer.stop)
         self._worker = None
 
         self.setWindowTitle('AI 辅助回复（本地召回 + 自带模型）')
+        self.setWindowIcon(toolbar_icon('ai'))
         self.setMinimumSize(560, 480)
         layout = QVBoxLayout(self)
 
@@ -157,10 +198,27 @@ class AIReplyDialog(QDialog):
         self.reply_edit = QTextEdit(self)
         layout.addWidget(self.reply_edit, 1)
 
+        target_row = QHBoxLayout()
+        self.target_label = QLabel(f'粘贴目标：{title}' if title else '尚未选择聊天窗口')
+        self.target_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.target_label.setWordWrap(True)
+        target_row.addWidget(self.target_label, 1)
+        select_target_btn = QPushButton('选择聊天窗口')
+        select_target_btn.clicked.connect(self._select_paste_target)
+        target_row.addWidget(select_target_btn)
+        layout.addLayout(target_row)
+
         bottom_row = QHBoxLayout()
         self.paste_btn = QPushButton('粘贴到聊天窗口')
         self.paste_btn.clicked.connect(self._paste_generated)
         bottom_row.addStretch()
+        self.copy_btn = QPushButton('复制草稿')
+        self.copy_btn.setEnabled(False)
+        self.copy_btn.clicked.connect(self._copy_draft)
+        self.reply_edit.textChanged.connect(
+            lambda: self.copy_btn.setEnabled(bool(self.reply_edit.toPlainText().strip()))
+        )
+        bottom_row.addWidget(self.copy_btn)
         bottom_row.addWidget(self.paste_btn)
         close_btn = QPushButton('关闭')
         close_btn.clicked.connect(self.reject)
@@ -195,6 +253,11 @@ class AIReplyDialog(QDialog):
             return
         if self._worker and self._worker.isRunning():
             return
+        try:
+            api_key = read_api_key(self.settings)
+        except CredentialError as error:
+            QMessageBox.warning(self, 'API Key 无法读取', str(error))
+            return
         self._refresh_recalled()
         active_prompt = self.prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT
         messages = build_chat_messages(
@@ -204,7 +267,7 @@ class AIReplyDialog(QDialog):
         self.status_label.setText('正在调用模型生成建议，请稍候…')
         self._worker = AIReplyWorker(
             self.settings.get('ai_base_url', ''),
-            self.settings.get('ai_api_key', ''),
+            api_key,
             self.settings.get('ai_model', ''),
             messages,
             self,
@@ -227,13 +290,7 @@ class AIReplyDialog(QDialog):
             rec = self._recalled[row]
             entry = self.data.get(rec['group'], [])[rec['index']]
             html = entry.get('html_content', '')
-            self.accept()
-            self.on_paste_text(
-                html,
-                target_hwnd=self.target_hwnd,
-                target_focus_hwnd=self.target_focus_hwnd,
-                auto_enter=False,
-            )
+            self._paste_to_target(html)
 
     def _paste_generated(self):
         text = self.reply_edit.toPlainText().strip()
@@ -242,10 +299,51 @@ class AIReplyDialog(QDialog):
             return
         lines = text.replace('\r\n', '\n').split('\n')
         html = ''.join(f'<p>{escape(line) if line else "<br/>"}</p>' for line in lines)
+        self._paste_to_target(html)
+
+    def _copy_draft(self):
+        text = self.reply_edit.toPlainText()
+        if text.strip():
+            QApplication.clipboard().setText(text)
+            self.status_label.setText('草稿已复制，可切换到聊天窗口粘贴。')
+
+    def _select_paste_target(self):
+        self.target_hwnd = self.target_focus_hwnd = None
+        self.target_label.setText('请切换到聊天窗口，点击消息输入框，再返回这里。')
+        self._target_timer.start()
+
+    def _capture_paste_target(self):
+        hwnd = win32gui.GetForegroundWindow()
+        title = _external_window_title(hwnd)
+        if title and not win32gui.IsIconic(hwnd):
+            self.target_hwnd = hwnd
+            self.target_focus_hwnd = get_focused_window(hwnd, win32gui, windll.user32)
+        elif self.isActiveWindow() and self.target_hwnd:
+            self._target_timer.stop()
+            title = _external_window_title(self.target_hwnd)
+            owner = _window_owner(self.target_hwnd) if title else None
+            if not owner:
+                self._select_paste_target()
+                return
+            self.remembered_target = (self.target_hwnd, self.target_focus_hwnd, owner)
+            self.target_label.setText(f'粘贴目标：{title}')
+
+    def _paste_to_target(self, html):
+        if self._target_timer.isActive():
+            self._capture_paste_target()
+        remembered = self.remembered_target
+        if (not _external_window_title(self.target_hwnd)
+                or (remembered and remembered[0] == self.target_hwnd
+                    and _window_owner(self.target_hwnd) != remembered[2])):
+            if remembered and remembered[0] == self.target_hwnd:
+                self.remembered_target = None
+            self._select_paste_target()
+            return
+        callback = self.on_paste_text
+        target_hwnd = self.target_hwnd
+        target_focus_hwnd = self.target_focus_hwnd
         self.accept()
-        self.on_paste_text(
-            html,
-            target_hwnd=self.target_hwnd,
-            target_focus_hwnd=self.target_focus_hwnd,
-            auto_enter=False,
-        )
+        QTimer.singleShot(0, lambda: callback(
+            html, target_hwnd=target_hwnd, target_focus_hwnd=target_focus_hwnd,
+            auto_enter=False, split_segments=False,
+        ))

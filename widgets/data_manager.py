@@ -1,4 +1,3 @@
-import shutil
 import os
 import re
 import tempfile
@@ -21,6 +20,7 @@ from services.archive_service import (
     inspect_backup_zip, list_backup_files, list_trash_files,
     restore_trash_file,
 )
+from services.ai_credentials import KEY_FIELDS, LEGACY_KEY, protect_settings, strip_credentials
 from services.data_store import (
     DataValidationError, IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE,
     atomic_write_json, build_document, load_json_document,
@@ -58,6 +58,21 @@ class DataManagerMixin:
             except Exception as e:
                 self._data_write_blocked = True
                 QMessageBox.warning(self, '数据加载失败', str(e))
+            else:
+                if LEGACY_KEY in self.settings:
+                    try:
+                        protected = protect_settings(self.settings)
+                        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+                        snapshot = os.path.join(BACKUP_DIR, f'Date_snapshot_{timestamp}.json')
+                        self._write_backup(snapshot, obj)
+                        atomic_write_json(path, {**obj, 'settings': protected})
+                    except Exception:
+                        QMessageBox.warning(
+                            self, 'API Key 迁移失败',
+                            '旧凭据尚未加密。原文件已保留，后续保存时会重试。',
+                        )
+                    else:
+                        self.settings = protected
         for entries in self.data.values():
             for entry in entries:
                 entry.pop('_pinyin', None)
@@ -82,8 +97,14 @@ class DataManagerMixin:
             return False
 
         try:
-            document = build_document(data, group_order, settings)
+            protected = protect_settings(settings)
+            document = build_document(data, group_order, protected)
             atomic_write_json(DATA_FILE, document)
+            if LEGACY_KEY in settings:
+                for field in KEY_FIELDS:
+                    settings.pop(field, None)
+                    if field in protected:
+                        settings[field] = protected[field]
             return True
         except Exception as e:
             QMessageBox.warning(self, '数据保存失败', str(e))
@@ -133,33 +154,36 @@ class DataManagerMixin:
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         backup_path = os.path.join(BACKUP_DIR, f'Date_backup_{timestamp}.json')
         try:
-            os.makedirs(BACKUP_DIR, exist_ok=True)
-            shutil.copy2(DATA_FILE, backup_path)
+            self._write_backup(backup_path)
             rotate_backups(BACKUP_DIR, self.settings.get('backup_keep', BACKUP_KEEP_DEFAULT))
             logger.info('定时备份完成: %s', backup_path)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             logger.error('定时备份失败: %s', e)
 
     def _create_pre_action_snapshot(self):
-        if getattr(self, '_data_write_blocked', False) or not os.path.exists(DATA_FILE):
+        source = self._data_file_path()
+        if getattr(self, '_data_write_blocked', False) or not source:
             return None
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         backup_path = os.path.join(BACKUP_DIR, f'Date_snapshot_{timestamp}.json')
         try:
-            os.makedirs(BACKUP_DIR, exist_ok=True)
-            shutil.copy2(DATA_FILE, backup_path)
+            self._write_backup(backup_path, load_json_document(source))
             return backup_path
-        except OSError as e:
+        except (OSError, ValueError) as e:
             logger.warning('创建操作前快照失败: %s', e)
             return None
+
+    @staticmethod
+    def _write_backup(path, document=None):
+        if document is None:
+            document = load_json_document(DATA_FILE)
+        atomic_write_json(path, {**document, 'settings': strip_credentials(document['settings'])})
 
     # ---- 导入 / 导出 --------------------------------------------------
 
     @staticmethod
     def _sanitize_settings_for_export(settings):
-        cleaned = dict(settings or {})
-        cleaned.pop('ai_api_key', None)
-        return cleaned
+        return strip_credentials(settings or {})
 
     def export_data(self):
         path, _ = QFileDialog.getSaveFileName(
@@ -216,7 +240,9 @@ class DataManagerMixin:
                     'backup_enabled', 'backup_time', 'backup_keep',
                     'window_geometry',
                 }
-                for k, v in imported_settings.items():
+                if any(self.settings.get(key) for key in KEY_FIELDS):
+                    runtime_keys.add('ai_base_url')
+                for k, v in strip_credentials(imported_settings).items():
                     if k not in runtime_keys:
                         new_settings[k] = v
                 self.settings = new_settings
@@ -299,7 +325,9 @@ class DataManagerMixin:
                 'backup_enabled', 'backup_time', 'backup_keep',
                 'window_geometry',
             }
-            for k, v in (imported_settings or {}).items():
+            if any(self.settings.get(key) for key in KEY_FIELDS):
+                runtime_keys.add('ai_base_url')
+            for k, v in strip_credentials(imported_settings or {}).items():
                 if k not in runtime_keys:
                     new_settings[k] = v
 
@@ -365,15 +393,22 @@ class DataManagerMixin:
             if confirm != QMessageBox.StandardButton.Yes:
                 return
             self._create_pre_action_snapshot()
-            self.data = obj['data']
-            self.group_order = obj['group_order']
-            self.settings = obj.get('settings', self.settings)
+            restored_settings = strip_credentials(obj['settings'])
+            if any(self.settings.get(key) for key in KEY_FIELDS):
+                restored_settings['ai_base_url'] = self.settings.get('ai_base_url', '')
+            for key in KEY_FIELDS:
+                if key in self.settings:
+                    restored_settings[key] = self.settings[key]
+            previous_write_blocked = getattr(self, '_data_write_blocked', False)
             self._data_write_blocked = False
-            if self.save_data():
+            if self._save_document(obj['data'], obj['group_order'], restored_settings):
+                self.data, self.group_order, self.settings = obj['data'], obj['group_order'], restored_settings
                 self.refresh_group_list()
                 self.refresh_entry_list()
                 QMessageBox.information(dialog, '恢复成功', '已从所选备份恢复数据。')
                 dialog.accept()
+            else:
+                self._data_write_blocked = previous_write_blocked
 
         restore_btn.clicked.connect(_do_restore)
         dialog.exec()

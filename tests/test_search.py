@@ -80,3 +80,12 @@ def test_highlight_span_merging():
 
     assert _find_highlight_spans('顺丰快递次日达', ['快递', '快递次']) == [(2, 5)]
     assert _find_highlight_spans('VIP售后VIP', ['vip']) == [(0, 3), (5, 8)]
+
+
+def test_search_excerpt_uses_body_only_for_missing_literal_terms():
+    from utils import search_match_excerpt
+    assert search_match_excerpt('订单已退款', '订单', ['订单', '退款']) == '订单已退款'
+    assert search_match_excerpt('PAYMENT', '', ['pay']) == 'PAYMENT'
+    for terms in ([], [''], ['tui'], ['订单']):
+        assert search_match_excerpt('订单', '订单', terms) == ''
+    assert search_match_excerpt('', '', ['缺失']) == ''

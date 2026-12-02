@@ -18,6 +18,75 @@ from services.data_store import (
 from widgets import data_manager
 
 
+def test_migrate_legacy_api_key_and_redact_backups(tmp_path, monkeypatch):
+    from services import ai_credentials as credentials
+
+    monkeypatch.chdir(tmp_path)
+    calls = []
+
+    def encrypt(data, description, entropy, reserved, prompt, flags):
+        calls.append((data, flags))
+        return b'opaque-dpapi-blob'
+
+    monkeypatch.setattr(credentials.win32crypt, 'CryptProtectData', encrypt)
+    monkeypatch.setattr(credentials.win32crypt, 'CryptUnprotectData',
+                        lambda *args: ('QuickReply AI', b'test-api-key'))
+
+    class Manager(data_manager.DataManagerMixin):
+        def refresh_group_list(self):
+            pass
+
+    manager = Manager()
+    original = legacy_document()
+    original['settings']['ai_api_key'] = 'test-api-key'
+    (tmp_path / 'Date.json').write_text(json.dumps(original), encoding='utf-8')
+    manager.load_data()
+    settings = load_json_document('Date.json')['settings']
+    assert manager.settings == settings and 'ai_api_key' not in settings
+    assert credentials.read_api_key(settings) == 'test-api-key'
+    assert calls == [(b'test-api-key', 1)]
+    migration_snapshot, = (tmp_path / 'backup').glob('Date_snapshot_*.json')
+    assert load_json_document(migration_snapshot)['settings'] == {'dock_enabled': False}
+    assert manager.save_data() and len(calls) == 1
+    path = manager._create_pre_action_snapshot()
+    assert load_json_document(path)['settings'] == {'dock_enabled': False}
+
+    manager.settings['ai_api_key'] = ''
+    assert manager.save_data()
+    assert load_json_document('Date.json')['settings'] == {'dock_enabled': False}
+
+
+def test_api_key_crypto_failure_preserves_file_and_rejects_unreadable_data(tmp_path, monkeypatch):
+    from services import ai_credentials as credentials
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / 'Date.json'
+    original = legacy_document()
+    original['settings']['ai_api_key'] = 'test-api-key'
+    path.write_text(json.dumps(original), encoding='utf-8')
+    before = path.read_bytes()
+    warnings = []
+    monkeypatch.setattr(data_manager.QMessageBox, 'warning', lambda *args: warnings.append(args[1:]))
+
+    def fail(*args):
+        raise credentials.WindowsError(2, 'CryptProtectData', 'test')
+
+    monkeypatch.setattr(credentials.win32crypt, 'CryptProtectData', fail)
+
+    class Manager(data_manager.DataManagerMixin):
+        def refresh_group_list(self):
+            pass
+
+    manager = Manager()
+    manager.load_data()
+    assert not manager.save_data()
+    assert path.read_bytes() == before
+    assert len(warnings) == 2
+    assert all('test-api-key' not in message for _, message in warnings)
+    with pytest.raises(credentials.CredentialError):
+        credentials.read_api_key({'ai_api_key_dpapi': 'bad token!'})
+
+
 def legacy_document():
     return {
         'data': {

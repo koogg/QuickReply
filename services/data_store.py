@@ -7,6 +7,7 @@ from datetime import time
 from config import (
     BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
 )
+from services.group_tree import ordered_groups
 
 
 CURRENT_SCHEMA_VERSION = 1
@@ -49,7 +50,7 @@ def merge_imported_groups(existing_data, existing_order, imported_data,
             if name not in merged_order:
                 merged_order.append(name)
 
-    return merged_data, merged_order, conflicts
+    return merged_data, ordered_groups(merged_order), conflicts
 
 
 def _validate_string_list(value, field_name):
@@ -147,6 +148,10 @@ def migrate_document(document):
     if version != CURRENT_SCHEMA_VERSION:
         raise DataValidationError(f'缺少从数据版本 {version} 开始的迁移步骤')
     validate_document(migrated)
+    data = migrated['data']
+    migrated['group_order'] = ordered_groups([
+        *(name for name in migrated['group_order'] if name in data), *data,
+    ])
     migrated['settings'] = _normalize_backup_settings(migrated['settings'])
     return migrated
 

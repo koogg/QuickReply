@@ -1,9 +1,9 @@
-from PyQt6.QtCore import QTime
+from PyQt6.QtCore import Qt, QSize, QTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox, QFormLayout,
     QPushButton, QTimeEdit, QLineEdit, QMessageBox, QScrollArea, QFrame,
-    QPlainTextEdit
+    QPlainTextEdit, QTabWidget
 )
 from widgets.app_ui import toolbar_icon
 from config import (
@@ -12,6 +12,7 @@ from config import (
     SETTINGS_DOCK_WIDTH_MIN,
 )
 from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT
+from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
 from services.process_matcher import normalize_process_list
 from widgets.hotkey_edit import HotkeyLineEdit
 
@@ -75,15 +76,25 @@ class SettingsDialog(QDialog):
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setSpacing(8)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        container = QWidget(scroll)
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 4, 0)
-        layout.setSpacing(8)
-        scroll.setWidget(container)
-        outer_layout.addWidget(scroll, 1)
+        tabs = QTabWidget(self)
+        tabs.setIconSize(QSize(18, 18))
+        outer_layout.addWidget(tabs, 1)
+
+        def page(title, icon_name):
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+            scroll.setWidget(container)
+            tabs.addTab(scroll, toolbar_icon(icon_name), title)
+            return layout
+
+        general = page('快捷与通用', 'keyboard')
+        dock = page('吸附', 'dock')
+        ai = page('AI 辅助', 'ai')
+        data = page('数据与备份', 'data')
 
         # ---- 触发方式 -----------------------------------------------------
         box, inner = _section('触发方式')
@@ -124,7 +135,7 @@ class SettingsDialog(QDialog):
         trigger_row.addWidget(self.double_key_widget)
         trigger_row.addStretch()
         inner.addLayout(trigger_row)
-        layout.addWidget(box)
+        general.addWidget(box)
 
         # ---- 吸附设置 -----------------------------------------------------
         box, inner = _section('吸附设置')
@@ -187,7 +198,7 @@ class SettingsDialog(QDialog):
         preset_btn.clicked.connect(self._fill_preset_processes)
         proc_layout.addWidget(preset_btn)
         inner.addWidget(self.dock_processes_widget)
-        layout.addWidget(box)
+        dock.addWidget(box)
 
         # ---- 通用 -----------------------------------------------------
         box, inner = _section('通用与外观')
@@ -234,7 +245,7 @@ class SettingsDialog(QDialog):
         self.font_size_spin.setSuffix(' pt')
         general_row2.addWidget(self.font_size_spin)
         inner.addLayout(general_row2)
-        layout.addWidget(box)
+        general.addWidget(box)
 
         # ---- AI 辅助（自带模型） -----------------------------------------
         ai_box, ai_inner = _section('AI 辅助回复（自带模型，可选）')
@@ -267,16 +278,23 @@ class SettingsDialog(QDialog):
         ai_row2.addWidget(QLabel('API Key:'))
         self.ai_key_edit = QLineEdit()
         self.ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.ai_key_edit.setPlaceholderText('仅存本地，导出默认剔除')
-        self.ai_key_edit.setText(self.settings.get('ai_api_key', ''))
+        self.ai_key_edit.setPlaceholderText('由当前 Windows 用户加密保存')
+        try:
+            self.ai_key_edit.setText(read_api_key(self.settings))
+        except CredentialError as error:
+            self.ai_key_edit.setPlaceholderText('旧密钥无法解密，请重新填写')
+            self.ai_key_edit.setToolTip(str(error))
+        self._initial_api_key = self.ai_key_edit.text()
         ai_row2.addWidget(self.ai_key_edit, 2)
-        ai_row2.addWidget(QLabel('召回:'))
+        ai_layout.addLayout(ai_row2)
+        options_row = QHBoxLayout()
+        options_row.addWidget(QLabel('参考话术:'))
         self.ai_top_k_spin = QSpinBox()
         self.ai_top_k_spin.setRange(1, 15)
         self.ai_top_k_spin.setValue(int(self.settings.get('ai_top_k', 5) or 5))
         self.ai_top_k_spin.setSuffix(' 条')
-        ai_row2.addWidget(self.ai_top_k_spin)
-        ai_row2.addWidget(QLabel('模板:'))
+        options_row.addWidget(self.ai_top_k_spin)
+        options_row.addWidget(QLabel('模板:'))
         self.ai_template_combo = QComboBox()
         for name, tpl in AI_PROMPT_TEMPLATES:
             self.ai_template_combo.addItem(name, tpl)
@@ -288,14 +306,14 @@ class SettingsDialog(QDialog):
         else:
             self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
         self.ai_template_combo.currentIndexChanged.connect(self._on_ai_template_changed)
-        ai_row2.addWidget(self.ai_template_combo, 1)
-        ai_layout.addLayout(ai_row2)
+        options_row.addWidget(self.ai_template_combo, 1)
+        ai_layout.addLayout(options_row)
 
         ai_row3 = QHBoxLayout()
         ai_row3.setSpacing(6)
         ai_row3.addWidget(QLabel('默认提示词:'))
         self.ai_prompt_edit = QPlainTextEdit()
-        self.ai_prompt_edit.setMaximumHeight(58)
+        self.ai_prompt_edit.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
         self.ai_prompt_edit.setPlaceholderText('定义 AI 客服的角色、语气、字数与边界要求')
         self.ai_prompt_edit.setPlainText(current_prompt)
         self.ai_prompt_edit.textChanged.connect(self._on_ai_prompt_edited)
@@ -303,20 +321,23 @@ class SettingsDialog(QDialog):
         ai_layout.addLayout(ai_row3)
 
         ai_inner.addWidget(self.ai_fields_widget)
-        layout.addWidget(ai_box)
+        ai.addWidget(ai_box)
 
         # ---- 定时备份 -----------------------------------------------------
         self.backup_section = BackupSection(self.settings)
-        layout.addWidget(self.backup_section)
-        layout.addStretch()
+        data.addWidget(self.backup_section)
 
-        bottom_row = QHBoxLayout()
+        data_actions = QHBoxLayout()
         manage = QPushButton('打开数据管理…')
         manage.clicked.connect(self._open_data_management)
-        bottom_row.addWidget(manage)
+        data_actions.addWidget(manage)
         stats_btn = QPushButton('本机使用统计…')
         stats_btn.clicked.connect(self._open_usage_stats)
-        bottom_row.addWidget(stats_btn)
+        data_actions.addWidget(stats_btn)
+        data_actions.addStretch()
+        data.addLayout(data_actions)
+
+        bottom_row = QHBoxLayout()
         bottom_row.addStretch()
 
         button_box = QDialogButtonBox()
@@ -394,19 +415,6 @@ class SettingsDialog(QDialog):
         if trigger_hk and dock_hk and trigger_hk == dock_hk:
             QMessageBox.warning(self, '热键冲突', '全局呼出热键与吸附快捷键不能相同。')
             return
-        if self.parent_app is not None:
-            from services.hotkey_registry import collect_entry_hotkeys
-            entry_map = collect_entry_hotkeys(
-                getattr(self.parent_app, 'data', {}),
-                getattr(self.parent_app, 'group_order', []),
-            )
-            for label, hk in (('全局呼出热键', trigger_hk), ('吸附快捷键', dock_hk)):
-                if hk and hk in entry_map:
-                    QMessageBox.warning(
-                        self, '热键冲突',
-                        f'{label}「{hk}」已被话术使用，请更换其它热键组合。',
-                    )
-                    return
         self.accept()
 
     def _on_dock_pos_changed(self, pos):
@@ -458,9 +466,10 @@ class SettingsDialog(QDialog):
             'ai_enabled': self.ai_enabled_check.isChecked(),
             'ai_base_url': self.ai_base_url_edit.text().strip(),
             'ai_model': self.ai_model_edit.text().strip(),
-            'ai_api_key': self.ai_key_edit.text().strip(),
             'ai_top_k': self.ai_top_k_spin.value(),
             'ai_system_prompt': self.ai_prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
         }
+        if self.ai_key_edit.text() != self._initial_api_key:
+            result[LEGACY_KEY] = self.ai_key_edit.text().strip()
         result.update(self.backup_section.values())
         return result

@@ -225,6 +225,23 @@ def entry_matches(entry, term, *, plain=None):
     return True
 
 
+def search_match_excerpt(plain, preview, terms):
+    """补充标题或预览未显示的正文命中位置，优先保留关键词。"""
+    if not terms or not plain:
+        return ''
+    lower = plain.lower()
+    visible = preview.lower()
+    for term in terms:
+        if not term or term in visible:
+            continue
+        pos = lower.find(term)
+        if pos >= 0:
+            start = max(0, pos - 5)
+            end = min(len(plain), pos + len(term) + 18)
+            return ('…' if start else '') + plain[start:end] + ('…' if end < len(plain) else '')
+    return ''
+
+
 def make_entry_label(preview, group_name, tags, *, show_group=False):
     """统一构造话术列表/菜单项的展示文本。"""
     label = f'[{group_name}] {preview}' if show_group and group_name else preview

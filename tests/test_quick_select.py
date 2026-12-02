@@ -81,6 +81,7 @@ def test_quick_select_searches_all_groups_and_sends_result_group(qapp):
     assert popup.entry_list.count() == 1
     result = popup.entry_list.item(0)
     assert result.data(popup.ENTRY_GROUP_ROLE) == '售后'
+    assert popup.scope_label.text() == '全部分组 · 搜索结果'
     assert '[售后]' in result.text()
 
     popup._send_entry(result)

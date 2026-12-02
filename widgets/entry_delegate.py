@@ -80,6 +80,10 @@ class EntryDelegate(QStyledItemDelegate):
     HIGHLIGHT_TERMS = Qt.ItemDataRole.UserRole + 8
     INDEX_PREFIX = Qt.ItemDataRole.UserRole + 9
 
+    def __init__(self, parent, *, numbered=False):
+        super().__init__(parent)
+        self.numbered = numbered
+
     def sizeHint(self, option, index):
         lines = 2 if index.data(self.DETAILS) else 1
         return QSize(super().sizeHint(option, index).width(), option.fontMetrics.height() * lines + 10)
@@ -93,13 +97,11 @@ class EntryDelegate(QStyledItemDelegate):
         colors = current_theme_colors()
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         color_hex = index.data(self.COLOR) or ''
-        left_pad = 8
         if color_hex and QColor.isValidColorName(color_hex):
-            bar_rect = QRect(option.rect.left() + 2, option.rect.top() + 3, 10, max(6, option.rect.height() - 6))
+            bar_rect = QRect(option.rect.left() + 2, option.rect.top() + 3, 3, max(6, option.rect.height() - 6))
             painter.fillRect(bar_rect, QColor(color_hex))
-            left_pad = 18
 
-        area = option.rect.adjusted(left_pad, 4, -8, -4)
+        area = option.rect.adjusted(10, 4, -8, -4)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         details = index.data(self.DETAILS)
         terms = index.data(self.HIGHLIGHT_TERMS) or []
@@ -108,9 +110,8 @@ class EntryDelegate(QStyledItemDelegate):
             line.setHeight(option.fontMetrics.height())
 
         prefix = index.data(self.INDEX_PREFIX) or ''
-        if prefix:
-            metrics = QFontMetrics(option.font)
-            pw = metrics.horizontalAdvance(prefix)
+        if self.numbered:
+            pw = max(option.fontMetrics.horizontalAdvance(f"{n}. ") for n in range(1, 10))
             painter.setFont(option.font)
             painter.setPen(QColor(colors['MUTED']))
             painter.drawText(QRect(line.left(), line.top(), pw, line.height()), flags, prefix)
@@ -118,11 +119,16 @@ class EntryDelegate(QStyledItemDelegate):
 
         preview = index.data(self.PREVIEW) or ''
         if index.data(self.PINNED):
-            preview = f'★ {preview}'
+            pin_width = option.fontMetrics.horizontalAdvance(' ★')
+            pin_rect = QRect(line.right() - pin_width + 1, line.top(), pin_width, line.height())
+            painter.setFont(option.font)
+            painter.setPen(QColor(colors['ACCENT']))
+            painter.drawText(pin_rect, flags, ' ★')
+            line.setRight(pin_rect.left() - 1)
         _draw_highlighted_text(painter, line, flags, preview, option.font, colors['INK'], terms)
 
         if details:
-            detail_rect = QRect(area.left(), line.bottom() + 1, area.width(), area.height() - line.height() - 1)
+            detail_rect = QRect(line.left(), line.bottom() + 1, area.right() - line.left() + 1, area.height() - line.height() - 1)
             font = painter.font()
             if font.pointSizeF() > 0:
                 font.setPointSizeF(max(8, font.pointSizeF() - 1))

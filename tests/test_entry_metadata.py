@@ -80,13 +80,14 @@ def test_editor_exposes_title_color_and_pinned(qapp):
     from config import ENTRY_COLORS
 
     non_empty_colors = [c for c, _ in ENTRY_COLORS if c]
-    assert len(non_empty_colors) == 9
+    assert len(set(non_empty_colors)) == len(non_empty_colors) == 20
 
     dialog = RichHuashuEditDialog(
         '<p>正文</p>', ['标签1'],
         title='常用问候', color='#00838f', pinned=True,
     )
-    assert dialog.color_combo.count() == 10
+    assert dialog.color_combo.count() == 21
+    assert dialog.color_combo.findData('#a78bfa') >= 0
     assert dialog.get_title() == '常用问候'
     assert dialog.get_color() == '#00838f'
     assert dialog.is_pinned() is True

@@ -94,7 +94,12 @@ def test_search_matches_chinese_text_beyond_preview_in_all_windows(qapp):
     for results in (window.entry_list, popup.entry_list):
         assert results.count() == 1
         assert results.item(0).text().endswith('甲...')
-    assert len(floating._collect_results()) == 1
+    from widgets.entry_delegate import EntryDelegate
+    window.settings = {}
+    floating.set_orientation('右侧')
+    for results in (window.entry_list, popup.entry_list, floating.result_list):
+        assert '退款' in results.item(0).data(EntryDelegate.DETAILS)
+        assert '退款' in results.item(0).data(EntryDelegate.HIGHLIGHT_TERMS)
 
 
 def test_add_in_search_retries_same_draft_and_preserves_filter(qapp, monkeypatch):
@@ -261,6 +266,7 @@ def test_home_toolbar_icons_and_window_identity(qapp):
     assert not any(label.text() == '分组' for label in window.findChildren(QLabel))
     images = []
     for button, name in ((window.add_group_btn, '新建分组'), (window.add_entry_btn, '新建话术'),
+                         (window.ai_btn, 'AI 辅助回复'),
                          (window.settings_btn, '设置')):
         assert button.text() == ''
         assert button.toolTip() == button.accessibleName() == name
@@ -297,3 +303,69 @@ def test_new_group_dialog_uses_chinese_buttons(qapp, tmp_path, monkeypatch):
     window.rename_group()
     assert buttons == ['确定', '取消'] * 2
     assert window.group_order == ['示例分组']
+
+
+def test_legacy_hotkeys_do_not_register_or_appear_in_lists(qapp, monkeypatch):
+    from unittest.mock import Mock
+    from widgets.entry_delegate import EntryDelegate
+    window = LayoutOnlyWindow()
+    key = '<ctrl>+<alt>+q'
+    window.settings = {'trigger_type': 'keyboard', 'trigger_key': key, 'dock_hotkey': '<ctrl>+d'}
+    window.group_order = ['售后']
+    window.data = {'售后': [{'html_content': '退款', 'hotkey': key}]}
+    window.refresh_group_list()
+    assert key not in window.entry_list.item(0).data(EntryDelegate.DETAILS)
+    factory = Mock(side_effect=lambda *args: Mock())
+    monkeypatch.setattr('main_window.HotKeyListenerThread', factory)
+    window.hotkey_listener = window.dock_hotkey_listener = None
+    window._setup_hotkey()
+    assert [call.args[0]['trigger_key'] for call in factory.call_args_list] == [key, '<ctrl>+d']
+    assert window.data['售后'][0]['hotkey'] == key
+
+
+def test_dock_scope_and_empty_states(qapp):
+    from widgets.search_widget import FloatingSearchWidget
+    window = LayoutOnlyWindow()
+    window.settings = {'dock_position': '右侧'}
+    window.data = {'售前': [], '售后': [{'html_content': '退款'}]}
+    window.group_order = list(window.data)
+    dock = FloatingSearchWidget(window)
+    dock.set_orientation('右侧')
+    dock.show()
+    dock.group_combo.setCurrentIndex(dock.group_combo.findData('售前'))
+    assert dock.empty_label.isVisible() and dock.empty_label.text() == '本组暂无话术'
+    dock.search_edit.setText('退款')
+    dock._do_search()
+    assert dock.scope_label.isVisible() and dock.scope_label.text() == '全部分组搜索'
+    assert dock.result_list.count() == 1 and dock.result_list.isVisible()
+    dock.search_edit.setText('无此内容')
+    dock._do_search()
+    assert dock.empty_label.isVisible() and dock.empty_label.text() == '没有匹配的话术'
+    dock.search_edit.clear()
+    assert dock.group_combo.currentData() == '售前' and not dock.scope_label.isVisible()
+    dock.set_orientation('底部')
+    assert not dock.empty_label.isVisible()
+    dock.close()
+
+
+def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
+    from PyQt6.QtWidgets import QTabWidget, QDialog
+    from widgets.settings_dialog import SettingsDialog
+    window = LayoutOnlyWindow()
+    key = '<ctrl>+<alt>+q'
+    window.data = {'售后': [{'html_content': '退款', 'hotkey': key}]}
+    window.group_order = ['售后']
+    dialog = SettingsDialog({'trigger_type': 'keyboard', 'trigger_key': key}, window)
+    tabs = dialog.findChild(QTabWidget)
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ['快捷与通用', '吸附', 'AI 辅助', '数据与备份']
+    icons = [tabs.tabIcon(i).pixmap(18, 18).toImage() for i in range(tabs.count())]
+    for index, icon in enumerate(icons):
+        assert any(icon.pixelColor(x, y).alpha() for x in range(18) for y in range(18))
+        assert icon not in icons[:index]
+    dialog.show()
+    tabs.setCurrentIndex(2)
+    dialog.ai_enabled_check.setChecked(True)
+    assert dialog.ai_prompt_edit.isVisible()
+    assert dialog.ai_prompt_edit.height() >= dialog.fontMetrics().lineSpacing() * 5
+    dialog._on_accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted

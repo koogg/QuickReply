@@ -7,6 +7,8 @@ from services.group_tree import (
     format_group_display,
     insert_subgroup_order,
     move_group_block,
+    ordered_groups,
+    reparent_group_tree,
     rename_group_tree,
 )
 from widgets.theme import THEMES, apply_theme, current_theme_name
@@ -53,6 +55,86 @@ def test_rename_rejects_slash_in_leaf():
         rename_group_tree({'售前': []}, ['售前'], '售前', 'A/B')
 
 
+def test_deep_branches_move_rename_and_delete_as_a_unit():
+    paths = ['A', 'A/B', 'A/B/C', 'A/B/C/D', 'A/E', 'A/E/F', 'Z']
+    data = {path: [] for path in paths}
+    data['A/B/C/D'] = ['保留内容']
+    assert move_group_block(paths, 'A/B', 1) == [
+        'A', 'A/E', 'A/E/F', 'A/B', 'A/B/C', 'A/B/C/D', 'Z',
+    ]
+    renamed, order, name = rename_group_tree(data, paths, 'A/B/C', '新组')
+    assert name == 'A/B/新组' and renamed['A/B/新组/D'] == ['保留内容']
+    assert format_group_display('A/B/新组/D') == '      └ D'
+    moved, order, name = reparent_group_tree(renamed, order, name, 'A/E/F')
+    assert name == 'A/E/F/新组'
+    assert order == ['A', 'A/B', 'A/E', 'A/E/F', name, f'{name}/D', 'Z']
+    assert moved[f'{name}/D'] == ['保留内容']
+    data, order, removed = delete_group_tree(moved, order, 'A/E')
+    assert removed == {'A/E', 'A/E/F', name, f'{name}/D'}
+    assert list(data) == order == ['A', 'A/B', 'Z']
+
+
+def test_reparent_rejects_cycles_and_branch_collisions():
+    data = {'A': [], 'A/B': [], 'Z': [], 'Z/A/孤立子组': []}
+    for destination in ('A', 'A/B', 'Z', '缺失'):
+        with pytest.raises(ValueError):
+            reparent_group_tree(data, list(data), 'A', destination)
+    assert list(data) == ['A', 'A/B', 'Z', 'Z/A/孤立子组']
+
+
+def test_order_restores_contiguous_branches_and_allows_deep_paths():
+    deep_path = '/'.join(['A', *('层' for _ in range(300))])
+    assert ordered_groups([deep_path, 'Z', 'A', 'A/B', 'A']) == ['A', deep_path, 'A/B', 'Z']
+
+
+def test_loaded_and_imported_deep_groups_stay_with_their_branch():
+    from services.data_store import merge_imported_groups, migrate_document
+
+    document = migrate_document({
+        'data': {'A': [], 'Z': [], 'A/B': [], 'A/B/C': []},
+        'group_order': ['A', 'Z', 'A/B'],
+    })
+    assert document['group_order'] == ['A', 'A/B', 'A/B/C', 'Z']
+    _, order, _ = merge_imported_groups(
+        document['data'], document['group_order'], {'A/B/C/D': []}, ['A/B/C/D'],
+    )
+    assert order == ['A', 'A/B', 'A/B/C', 'A/B/C/D', 'Z']
+
+
+def test_deleting_deep_branch_requires_a_snapshot(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    from services.data_store import load_json_document
+
+    monkeypatch.chdir(tmp_path)
+    window = SubGroupWindow()
+    original = {
+        **window.data, '售前/物流': [],
+        '售前/物流/时效': [{'html_content': '两天'}], '售前/物流/时效/节假日': [],
+    }
+    assert window._commit_groups(original, list(original))
+    window.refresh_group_list('售前/物流')
+    questions = []
+    warnings = []
+
+    def confirm(_parent, _title, message, _buttons):
+        questions.append(message)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, 'question', confirm)
+    monkeypatch.setattr(QMessageBox, 'warning', lambda *args: warnings.append(args))
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_create_pre_action_snapshot', lambda: None)
+        window.delete_group()
+        assert window.data == original and warnings
+
+    window.delete_group()
+    assert '2 个子分组' in questions[-1] and '1 条话术' in questions[-1]
+    assert set(window.data) == {'售前', '售后'}
+    snapshot, = (tmp_path / 'backup').glob('Date_snapshot_*.json')
+    assert load_json_document(snapshot)['data'] == original
+    window.deleteLater()
+
+
 def test_dark_and_light_theme_switching(qapp):
     try:
         apply_theme(qapp, 'dark', font_size=11)
@@ -94,4 +176,28 @@ def test_add_group_dialog_defaults_to_top_level_and_supports_selecting_parent(qa
     QTimer.singleShot(0, create_sub)
     window.add_group_btn.click()
     assert window.group_order == ['售前', '售前/发货时效', '售后', '物流']
+
+    def create_grandchild():
+        dlg = qapp.activeModalWidget()
+        assert dlg.parent_combo.currentData() == '售前/发货时效'
+        dlg.setTextValue('节假日')
+        dlg.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+
+    QTimer.singleShot(0, create_grandchild)
+    window.add_group(default_parent='售前/发货时效')
+    assert window.get_current_group() == '售前/发货时效/节假日'
+    assert window.group_list.currentItem().toolTip() == window.get_current_group()
+    assert not window.group_up_btn.isEnabled() and not window.group_down_btn.isEnabled()
+
+    def move_branch():
+        dlg = qapp.activeModalWidget()
+        assert dlg.parent_combo.findData('售前/发货时效/节假日') == -1
+        dlg.parent_combo.setCurrentIndex(dlg.parent_combo.findData('物流'))
+        dlg.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).click()
+
+    window.group_list.setCurrentRow(1)
+    QTimer.singleShot(0, move_branch)
+    window.reparent_group()
+    assert window.get_current_group() == '物流/发货时效'
+    assert window.group_order == ['售前', '售后', '物流', '物流/发货时效', '物流/发货时效/节假日']
     window.deleteLater()

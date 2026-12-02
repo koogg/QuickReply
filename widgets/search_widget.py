@@ -4,7 +4,7 @@ from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
-    QListWidget, QListWidgetItem, QApplication, QComboBox, QPushButton
+    QListWidget, QListWidgetItem, QApplication, QComboBox, QPushButton, QLabel
 )
 
 from widgets.app_ui import toolbar_icon
@@ -13,7 +13,7 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms
+from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms, search_match_excerpt
 from widgets.entry_delegate import EntryDelegate
 from widgets.theme import SEARCH_HINT
 from services.group_tree import format_group_display
@@ -96,8 +96,18 @@ class FloatingSearchWidget(QWidget):
         self.search_edit.textChanged.connect(self.on_search_text_changed)
         self.main_layout.addWidget(self.search_edit)
 
-        self.result_list = QListWidget()
-        self.result_list.setItemDelegate(EntryDelegate(self.result_list))
+        self.scope_label = QLabel(self)
+        self.scope_label.setObjectName('helperText')
+        self.scope_label.setContentsMargins(6, 2, 4, 2)
+        self.scope_label.hide()
+        self.main_layout.addWidget(self.scope_label)
+        self.empty_label = QLabel(self)
+        self.empty_label.setObjectName('emptyState')
+        self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_label.hide()
+        self.main_layout.addWidget(self.empty_label, 1)
+        self.result_list = QListWidget(self)
+        self.result_list.setItemDelegate(EntryDelegate(self.result_list, numbered=True))
         self.result_list.itemClicked.connect(self._on_item_clicked)
         self.result_list.installEventFilter(self)
         self.result_list.hide()
@@ -116,8 +126,6 @@ class FloatingSearchWidget(QWidget):
         self._last_x = -1
         self._last_y = -1
         self._rebuild_layout()
-        if self.isVisible() and self._orientation == '右侧':
-            self._refresh_result_list()
 
     def _rebuild_layout(self):
         is_right = self._orientation == '右侧'
@@ -132,17 +140,18 @@ class FloatingSearchWidget(QWidget):
             self.setMinimumHeight(200)
             self.setMaximumHeight(800)
             self.search_edit.setFixedHeight(30)
-            self.refresh_groups()
             self.right_header_widget.show()
             if self.main_layout.indexOf(self.result_list) == -1:
                 self.main_layout.addWidget(self.result_list)
-            self.result_list.show()
+            self.refresh_groups()
             if self.results_menu:
                 self.results_menu.close()
                 self.results_menu.deleteLater()
                 self.results_menu = None
         else:
             self.right_header_widget.hide()
+            self.scope_label.hide()
+            self.empty_label.hide()
             self.setMinimumSize(200, 30)
             self.setMaximumSize(5000, 30)
             self.resize(self.width(), 30)
@@ -165,9 +174,12 @@ class FloatingSearchWidget(QWidget):
             for g in getattr(self.parent_app, 'group_order', []):
                 if g in self.parent_app.data:
                     self.group_combo.addItem(format_group_display(g, len(self.parent_app.data[g])), g)
+                    self.group_combo.setItemData(self.group_combo.count() - 1, g, Qt.ItemDataRole.ToolTipRole)
         idx = self.group_combo.findData(prev_data)
         self.group_combo.setCurrentIndex(max(0, idx))
         self.group_combo.blockSignals(False)
+        if self._orientation == '右侧':
+            self._refresh_result_list()
 
     def _on_group_filter_changed(self):
         if self._orientation == '右侧':
@@ -190,7 +202,6 @@ class FloatingSearchWidget(QWidget):
         self.set_orientation(pos)
         if self._orientation == '右侧':
             self.refresh_groups()
-            self._refresh_result_list()
         self.position_timer.start(100)
         self.update_position()
 
@@ -373,7 +384,7 @@ class FloatingSearchWidget(QWidget):
                 title = (entry.get('title', '') or '').strip()
                 preview = truncate_preview(title if title else plain_text_raw, MENU_PREVIEW_LENGTH)
                 results.append({'group': group_name, 'index': i, 'data': entry,
-                                'preview': preview, 'tags': tags_list})
+                                'preview': preview, 'plain': plain_text_raw, 'tags': tags_list})
                 if limit is not None and not favorites_only and len(results) >= limit:
                     return results
         if favorites_only:
@@ -405,6 +416,9 @@ class FloatingSearchWidget(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, r['index'])
             item.setData(Qt.ItemDataRole.UserRole + 1, r['group'])
             details = ([r['group']] if show_group else []) + [f'#{tag}' for tag in r['tags']]
+            excerpt = search_match_excerpt(r['plain'], r['preview'], terms)
+            if excerpt:
+                details.insert(0, excerpt)
             item.setData(EntryDelegate.PREVIEW, r['preview'])
             item.setData(EntryDelegate.DETAILS, '  '.join(details))
             item.setData(EntryDelegate.COLOR, entry.get('color', ''))
@@ -415,6 +429,17 @@ class FloatingSearchWidget(QWidget):
             item.setToolTip(entry.get('html_content', ''))
             self.result_list.addItem(item)
         self.result_list.blockSignals(False)
+        self.scope_label.setText('常用话术搜索' if group_filter == '__favorites__' else '全部分组搜索')
+        self.scope_label.setVisible(bool(self.pending_search_text))
+        if self.pending_search_text:
+            message = '没有匹配的话术'
+        elif group_filter == '__favorites__':
+            message = '暂无置顶或常用话术'
+        else:
+            message = '本组暂无话术' if group_filter else '暂无话术'
+        self.empty_label.setText(message)
+        self.empty_label.setVisible(not results)
+        self.result_list.setVisible(bool(results))
 
     def _show_menu_results(self):
         results = self._collect_results(15)

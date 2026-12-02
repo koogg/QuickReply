@@ -36,7 +36,7 @@ class PasteControllerMixin:
     """
 
     def _do_paste_text(self, html_content, target_hwnd=None, target_focus_hwnd=None,
-                       auto_enter=None):
+                       auto_enter=None, split_segments=True):
         sequence_id = getattr(self, '_paste_sequence_id', 0) + 1
         self._paste_sequence_id = sequence_id
         if not target_hwnd:
@@ -53,16 +53,16 @@ class PasteControllerMixin:
             self._saved_clipboard_snapshot = None
         self._paste_target_hwnd = target_hwnd
         self._paste_target_focus_hwnd = target_focus_hwnd
-        self._paste_operations = iter(
-            self._build_paste_operations(html_content, auto_enter=auto_enter)
-        )
+        self._paste_operations = iter(self._build_paste_operations(
+            html_content, auto_enter=auto_enter, split_segments=split_segments,
+        ))
         self._run_next_paste_operation(sequence_id)
 
-    def _build_paste_operations(self, html_content, *, auto_enter=False):
+    def _build_paste_operations(self, html_content, *, auto_enter=False, split_segments=True):
         """按编辑时的先后顺序拆分文本片段、文件附件和分段回车动作。"""
         abs_base = os.path.abspath(MEDIA_BASE_DIR)
         operations = []
-        segments = SEGMENT_SPLIT_RE.split(html_content or '')
+        segments = SEGMENT_SPLIT_RE.split(html_content or '') if split_segments else [html_content or '']
         for seg_idx, segment_html in enumerate(segments):
             if seg_idx > 0 and operations and operations[-1][0] != 'enter':
                 operations.append(('enter',))

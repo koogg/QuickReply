@@ -11,6 +11,7 @@ import zipfile
 from html import escape, unescape
 from pathlib import Path
 
+from services.ai_credentials import strip_credentials
 from services.data_store import (
     DataValidationError,
     merge_imported_groups,
@@ -55,6 +56,7 @@ def _collect_referenced_rel_paths(data, media_base_dir):
 def export_backup_zip(zip_path, document, media_base_dir):
     """把已校验文档和引用的媒体附件打包为完整 ZIP（原子写入）。"""
     validate_document(document)
+    document = {**document, 'settings': strip_credentials(document['settings'])}
     target = os.path.abspath(zip_path)
     target_dir = os.path.dirname(target)
     os.makedirs(target_dir, exist_ok=True)

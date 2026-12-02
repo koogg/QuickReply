@@ -4,7 +4,7 @@ from PyQt6.QtCore import Qt, QTimer, QEvent
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QListWidget,
-    QListWidgetItem, QLineEdit, QLabel, QPushButton, QApplication
+    QListWidgetItem, QLineEdit, QLabel, QPushButton, QApplication, QSizePolicy
 )
 
 from widgets.app_ui import toolbar_icon
@@ -12,7 +12,7 @@ from config import MENU_PREVIEW_LENGTH
 from services.group_tree import format_group_display
 from widgets.entry_delegate import EntryDelegate
 from widgets.theme import SEARCH_HINT
-from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms
+from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms, search_match_excerpt
 from services.window_activation import get_focused_window
 
 
@@ -81,9 +81,18 @@ class QuickSelectPopup(QWidget):
         right_layout.setContentsMargins(0, 0, 4, 4)
         right_layout.setSpacing(2)
         self.entry_list = QListWidget()
-        self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
+        self.entry_list.setItemDelegate(EntryDelegate(self.entry_list, numbered=True))
         self.entry_list.itemClicked.connect(self._send_entry)
-        right_layout.addWidget(QLabel('话术'))
+        header = QHBoxLayout()
+        self.scope_label = QLabel()
+        self.scope_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.scope_label.setMinimumWidth(0)
+        self.scope_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self.scope_label, 1)
+        self.shortcut_hint = QLabel('Alt+1–9')
+        self.shortcut_hint.setObjectName('helperText')
+        header.addWidget(self.shortcut_hint)
+        right_layout.addLayout(header)
         self.entry_list.installEventFilter(self)
         right_layout.addWidget(self.entry_list)
         self.empty_label = QLabel('暂无话术')
@@ -107,6 +116,7 @@ class QuickSelectPopup(QWidget):
                 count = len(self.parent_app.data[g])
                 item = QListWidgetItem(format_group_display(g, count))
                 item.setData(Qt.ItemDataRole.UserRole, g)
+                item.setToolTip(g)
                 self.group_list.addItem(item)
         self.group_list.blockSignals(False)
 
@@ -134,6 +144,12 @@ class QuickSelectPopup(QWidget):
             current_group = self._current_group()
             groups = [current_group] if current_group else []
 
+        if favorites_only:
+            scope = '常用话术 · 搜索结果' if filter_text else '常用话术'
+        else:
+            scope = '全部分组 · 搜索结果' if filter_text else (self._current_group() or '全部分组')
+        self.scope_label.setText(scope)
+        self.scope_label.setToolTip(scope)
         matched = []
         for group in groups:
             if group not in self.parent_app.data:
@@ -171,6 +187,9 @@ class QuickSelectPopup(QWidget):
             li.setData(Qt.ItemDataRole.UserRole, i)
             li.setData(self.ENTRY_GROUP_ROLE, group)
             details = ([group] if show_group else []) + [f'#{tag}' for tag in tags]
+            excerpt = search_match_excerpt(plain, preview, terms)
+            if excerpt:
+                details.insert(0, excerpt)
             li.setData(EntryDelegate.PREVIEW, preview)
             li.setData(EntryDelegate.DETAILS, '  '.join(details))
             li.setData(EntryDelegate.COLOR, entry.get('color', ''))
@@ -196,6 +215,11 @@ class QuickSelectPopup(QWidget):
             self._send_entry(self.entry_list.currentItem())
 
     def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.FocusIn:
+            self.shortcut_hint.setText('1–9' if obj is self.entry_list else 'Alt+1–9')
+            self.shortcut_hint.show()
+        elif event.type() == QEvent.Type.FocusOut:
+            self.shortcut_hint.hide()
         if obj is self.search_edit and event.type() == QEvent.Type.InputMethod:
             self._composing = bool(event.preeditString())
         if event.type() == QEvent.Type.KeyPress and not self._composing:
@@ -279,100 +303,3 @@ class QuickSelectPopup(QWidget):
         self._load_data()
         self.search_edit.setFocus()
         self.show()
-
-
-class HotkeyGroupPopup(QWidget):
-    """多条话术共用同一快捷键时弹出的精简候选框。"""
-
-    def __init__(self, parent_app=None):
-        super().__init__(
-            None,
-            Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.Tool,
-        )
-        self.parent_app = parent_app
-        self.target_hwnd = None
-        self.target_focus_hwnd = None
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(460)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(4)
-        self.header_label = QLabel('快捷键候选（按 1~9 或回车发送）')
-        self.header_label.setObjectName('helperText')
-        layout.addWidget(self.header_label)
-        self.cand_list = QListWidget(self)
-        self.cand_list.setItemDelegate(EntryDelegate(self.cand_list))
-        self.cand_list.itemClicked.connect(self._send_item)
-        self.cand_list.installEventFilter(self)
-        layout.addWidget(self.cand_list)
-
-    def show_candidates(self, hotkey_str, candidates, *, target_hwnd=None, target_focus_hwnd=None):
-        self.target_hwnd = target_hwnd
-        self.target_focus_hwnd = target_focus_hwnd
-        self.header_label.setText(f'热键 {hotkey_str} 候选（按 1~9 或回车发送）')
-        self.cand_list.clear()
-        for row_idx, (group, idx, entry) in enumerate(candidates):
-            plain = extract_preview(entry.get('html_content', ''))
-            title = (entry.get('title', '') or '').strip()
-            preview = truncate_preview(title if title else plain, MENU_PREVIEW_LENGTH)
-            tags = entry.get('tags', [])
-            item = QListWidgetItem(make_entry_label(preview, group, tags, show_group=True))
-            item.setData(Qt.ItemDataRole.UserRole, (group, idx, entry.get('html_content', '')))
-            item.setData(EntryDelegate.PREVIEW, preview)
-            details = [group] + [f'#{t}' for t in tags]
-            item.setData(EntryDelegate.DETAILS, '  '.join(details))
-            item.setData(EntryDelegate.COLOR, entry.get('color', ''))
-            item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
-            if row_idx < 9:
-                item.setData(EntryDelegate.INDEX_PREFIX, f'{row_idx + 1}. ')
-            self.cand_list.addItem(item)
-        if self.cand_list.count() > 0:
-            self.cand_list.setCurrentRow(0)
-        self.adjustSize()
-        cursor = QCursor.pos()
-        screen = QApplication.screenAt(cursor) or QApplication.primaryScreen()
-        if screen:
-            geo = screen.availableGeometry()
-            x = max(geo.left(), min(cursor.x(), geo.right() - self.width()))
-            y = max(geo.top(), min(cursor.y(), geo.bottom() - self.height()))
-            self.move(x, y)
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self.cand_list.setFocus()
-
-    def eventFilter(self, obj, event):
-        if obj is self.cand_list and event.type() == QEvent.Type.KeyPress:
-            key = event.key()
-            if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
-                idx = key - Qt.Key.Key_1
-                if idx < self.cand_list.count():
-                    self._send_item(self.cand_list.item(idx))
-                return True
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                self._send_item(self.cand_list.currentItem())
-                return True
-            if key == Qt.Key.Key_Escape:
-                self.close()
-                return True
-        return super().eventFilter(obj, event)
-
-    def _send_item(self, item):
-        if not item or not self.parent_app:
-            return
-        group, idx, html = item.data(Qt.ItemDataRole.UserRole)
-        target_hwnd = self.target_hwnd
-        target_focus_hwnd = self.target_focus_hwnd
-        self.close()
-        if hasattr(self.parent_app, 'record_entry_usage'):
-            self.parent_app.record_entry_usage(group, idx)
-        QTimer.singleShot(
-            0,
-            lambda: self.parent_app._do_paste_text(
-                html,
-                target_hwnd=target_hwnd,
-                target_focus_hwnd=target_focus_hwnd,
-            ),
-        )

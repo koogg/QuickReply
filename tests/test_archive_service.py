@@ -34,7 +34,7 @@ def test_export_and_import_full_zip_preserves_media_and_handles_conflicts(tmp_pa
             ]
         },
         ['客服'],
-        {},
+        {'ai_api_key': 'test-plaintext', 'ai_api_key_dpapi': 'test-protected', 'ai_model': 'demo'},
     )
     zip_path = tmp_path / 'backup.zip'
     count = export_backup_zip(zip_path, doc, src_media)
@@ -42,6 +42,7 @@ def test_export_and_import_full_zip_preserves_media_and_handles_conflicts(tmp_pa
 
     # 仅打包被引用的媒体
     with zipfile.ZipFile(zip_path, 'r') as zf:
+        assert json.loads(zf.read('Date.json'))['settings'] == {'ai_model': 'demo'}
         assert sorted(zf.namelist()) == [
             'Date.json',
             'media_files/files/doc.txt',

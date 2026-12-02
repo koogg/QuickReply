@@ -5,14 +5,13 @@ import shutil
 import uuid
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont, QIcon, QImageReader, QPixmap, QTextCursor, QTextFormat
+from PyQt6.QtGui import QColor, QIcon, QImageReader, QPixmap, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QLineEdit, QDialogButtonBox, QMessageBox, QFileDialog
 )
 
 from widgets.app_ui import toolbar_icon
-from widgets.hotkey_edit import HotkeyLineEdit
 from config import (
     ENTRY_COLORS, MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
     EDITOR_IMAGE_MAX_WIDTH, SEGMENT_SPLIT_MARKER
@@ -50,10 +49,8 @@ class CustomTextEdit(QTextEdit):
 
 class RichHuashuEditDialog(QDialog):
     def __init__(self, html_content=None, tags=None, parent=None, *,
-                 title='', color='', pinned=False, hotkey='',
-                 conflict_checker=None):
+                 title='', color='', pinned=False):
         super().__init__(parent)
-        self._conflict_checker = conflict_checker
         self.setWindowTitle('编辑话术' if html_content else '新建话术')
         self.setWindowIcon(toolbar_icon('edit' if html_content else 'entry'))
         self.setMinimumSize(550, 500)
@@ -103,29 +100,18 @@ class RichHuashuEditDialog(QDialog):
         self.content_edit.cursorPositionChanged.connect(self._leave_attachment_link)
         if html_content:
             self.content_edit.setHtml(self._prepare_html_for_editing(html_content))
-        self.content_edit.setFont(QFont('Arial', 10))
         layout.addWidget(self.content_edit)
 
-        self.tags_label = QLabel("标签 (多个标签请用英文逗号 ',' 分隔):")
-        layout.addWidget(self.tags_label)
-
+        tags_row = QHBoxLayout()
+        self.tags_label = QLabel('标签')
+        tags_row.addWidget(self.tags_label)
         self.tags_edit = QLineEdit(self)
+        self.tags_edit.setPlaceholderText('例如：售后, 退款')
+        self.tags_label.setBuddy(self.tags_edit)
         if tags and isinstance(tags, list):
             self.tags_edit.setText(', '.join(tags))
-        layout.addWidget(self.tags_edit)
-
-        hotkey_row = QHBoxLayout()
-        hotkey_row.addWidget(QLabel('直达热键:'))
-        self.hotkey_edit = HotkeyLineEdit(self)
-        self.hotkey_edit.setPlaceholderText('可选，多条共用热键可弹出分组候选')
-        self.hotkey_edit.setText(hotkey or '')
-        self.hotkey_edit.textChanged.connect(self._update_hotkey_hint)
-        hotkey_row.addWidget(self.hotkey_edit, 1)
-        self.hotkey_hint_label = QLabel('')
-        self.hotkey_hint_label.setObjectName('helperText')
-        hotkey_row.addWidget(self.hotkey_hint_label)
-        layout.addLayout(hotkey_row)
-        self._update_hotkey_hint(self.hotkey_edit.text())
+        tags_row.addWidget(self.tags_edit, 1)
+        layout.addLayout(tags_row)
 
         button_box = QDialogButtonBox()
         save_btn = button_box.addButton('保存', QDialogButtonBox.ButtonRole.AcceptRole)
@@ -311,30 +297,8 @@ class RichHuashuEditDialog(QDialog):
     def is_pinned(self):
         return self.pinned_check.isChecked()
 
-    def get_hotkey(self):
-        return self.hotkey_edit.text().strip().lower()
-
-    def _update_hotkey_hint(self, text):
-        if not hasattr(self, 'hotkey_hint_label'):
-            return
-        if not text.strip() or not self._conflict_checker:
-            self.hotkey_hint_label.setText('')
-            return
-        kind, info = self._conflict_checker(text.strip())
-        if kind == 'system':
-            self.hotkey_hint_label.setText(f'⚠ {info}')
-        elif kind == 'shared':
-            self.hotkey_hint_label.setText(f'将与 {len(info)} 条话术共用分组候选')
-        else:
-            self.hotkey_hint_label.setText('')
-
     def accept_dialog(self):
         if not self.content_edit.toPlainText().strip():
             QMessageBox.warning(self, '提示', '话术内容不能为空')
             return
-        if self._conflict_checker and self.get_hotkey():
-            kind, info = self._conflict_checker(self.get_hotkey())
-            if kind == 'system':
-                QMessageBox.warning(self, '热键冲突', f'{info}，请更换其它热键组合或清空。')
-                return
         super().accept()

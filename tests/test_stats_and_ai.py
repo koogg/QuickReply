@@ -95,6 +95,7 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     sanitized = DataManagerMixin._sanitize_settings_for_export({
         'theme': 'dark',
         'ai_api_key': 'sk-must-not-export',
+        'ai_api_key_dpapi': 'must-not-export-either',
     })
     assert sanitized == {'theme': 'dark'}
 
@@ -117,3 +118,103 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     settings_dlg.ai_template_combo.setCurrentIndex(2)
     assert settings_dlg.get_settings()['ai_system_prompt'] == AI_PROMPT_TEMPLATES[2][1]
     settings_dlg.deleteLater()
+
+
+def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypatch):
+    from widgets import stats_ai_dialogs as dialogs
+    from PyQt6.QtWidgets import QDialog
+
+    calls = []
+    dialog = AIReplyDialog({}, [], {'send_mode': 'paste_and_enter'},
+                           lambda html, **options: calls.append((html, options)))
+    dialog.reply_edit.setPlainText('您好 <客户>\n第二行[分段]')
+    dialog.show()
+    dialog.paste_btn.click()
+    assert dialog.isVisible() and dialog.reply_edit.toPlainText().endswith('[分段]')
+    assert dialog._target_timer.isActive() and not calls
+
+    foreground = 21
+    monkeypatch.setattr(dialogs.win32gui, 'GetForegroundWindow', lambda: foreground)
+    monkeypatch.setattr(dialogs.win32gui, 'IsIconic', lambda hwnd: False)
+    monkeypatch.setattr(dialogs, '_external_window_title',
+                        lambda hwnd: '测试聊天' if hwnd == 21 else '')
+    monkeypatch.setattr(dialogs, '_window_owner', lambda hwnd: (1, 2))
+    monkeypatch.setattr(dialogs, 'get_focused_window', lambda *args: 22)
+    dialog._capture_paste_target()
+    foreground = 0
+    monkeypatch.setattr(dialog, 'isActiveWindow', lambda: True)
+    dialog._capture_paste_target()
+    assert dialog.target_label.text() == '粘贴目标：测试聊天'
+    dialog.paste_btn.click()
+    assert dialog.result() == QDialog.DialogCode.Accepted and not calls
+    qapp.processEvents()
+    assert calls == [('<p>您好 &lt;客户&gt;</p><p>第二行[分段]</p>', {
+        'target_hwnd': 21, 'target_focus_hwnd': 22,
+        'auto_enter': False, 'split_segments': False,
+    })]
+
+
+def test_ai_paste_disables_segment_enters():
+    from widgets.paste_controller import PasteControllerMixin
+
+    operations = PasteControllerMixin()._build_paste_operations(
+        '<p>第一段[分段]第二段</p>', split_segments=False,
+    )
+    assert [(operation[0], operation[-1]) for operation in operations] == [
+        ('html', '第一段[分段]第二段'),
+    ]
+
+
+def test_ai_remembers_selected_window_between_dialogs(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QMainWindow
+    from main_window import KefuHelperApp
+    from widgets import stats_ai_dialogs as dialogs
+
+    window = QMainWindow()
+    window.data, window.group_order, window.settings = {}, [], {}
+    window.floating_search = None
+    window._ai_paste_target = None
+    window._do_paste_text = lambda *args, **kwargs: None
+    foreground = 21
+    owner = (1, 2)
+    seen = []
+    monkeypatch.setattr(dialogs.win32gui, 'GetForegroundWindow', lambda: foreground)
+    monkeypatch.setattr(dialogs.win32gui, 'IsIconic', lambda hwnd: False)
+    monkeypatch.setattr(dialogs, '_external_window_title',
+                        lambda hwnd: '测试聊天' if hwnd == 21 else '')
+    monkeypatch.setattr(dialogs, '_window_owner', lambda hwnd: owner)
+    monkeypatch.setattr(dialogs, 'get_focused_window', lambda *args: 22)
+    monkeypatch.setattr(AIReplyDialog, 'isActiveWindow', lambda self: True)
+
+    def select(dialog):
+        nonlocal foreground
+        dialog._select_paste_target()
+        dialog._capture_paste_target()
+        foreground = 0
+        dialog._capture_paste_target()
+        dialog.reject()
+
+    monkeypatch.setattr(AIReplyDialog, 'exec', select)
+    KefuHelperApp.open_ai_reply_dialog(window)
+    monkeypatch.setattr(AIReplyDialog, 'exec', lambda dialog: seen.append(
+        (dialog.target_hwnd, dialog.target_focus_hwnd, dialog.target_label.text())
+    ))
+    KefuHelperApp.open_ai_reply_dialog(window)
+    owner = (3, 4)
+    KefuHelperApp.open_ai_reply_dialog(window)
+    assert seen == [(21, 22, '粘贴目标：测试聊天'), (None, None, '尚未选择聊天窗口')]
+    assert window._ai_paste_target is None
+
+
+def test_ai_copies_plain_draft_without_a_target(qapp):
+    clipboard = qapp.clipboard()
+    dialog = AIReplyDialog({}, [], {}, lambda *a, **kw: None)
+    assert not dialog.copy_btn.isEnabled()
+    dialog.reply_edit.setPlainText('  您好 <客户>\n第二行')
+    assert dialog.copy_btn.isEnabled()
+    dialog.show()
+    dialog.copy_btn.click()
+    assert clipboard.text() == '  您好 <客户>\n第二行'
+    assert dialog.isVisible() and dialog.target_hwnd is None
+    assert '草稿已复制' in dialog.status_label.text()
+    dialog.close()
