@@ -90,9 +90,16 @@ jobs:
         with:
           name: ${{ needs.build.outputs.archive }}
           path: release-files
+          skip-decompress: true
 
       - name: Attach ZIP to the published Release
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE: ${{ needs.build.outputs.archive }}
-        run: gh release upload "$GITHUB_REF_NAME" "release-files/$ARCHIVE" --repo "$GITHUB_REPOSITORY"
+        run: |
+          asset="release-files/$ARCHIVE"
+          if [[ ! -f "$asset" || ! -s "$asset" ]]; then
+            printf 'Expected a non-empty ZIP at %s\n' "$asset" >&2
+            exit 1
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY"
