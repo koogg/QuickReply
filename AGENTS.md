@@ -55,6 +55,7 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
 - `backup/`：运行时 JSON 定时备份与高风险操作前快照。
 - `media_trash/`：未引用媒体的可恢复回收区。
 - `build.py`、`QuickReply.spec`：PyInstaller 构建配置。
+- `.github/workflows/build-windows.yml`：Windows x64 在线测试和打包。ZIP 文件名取自 `config.py`，已发布的 Release 标签须与 `APP_VERSION` 一致。
 - `icon.ico`：主窗口、任务栏、托盘和打包 EXE 的多尺寸应用图标。
 - `docs/`：架构、数据、部署和开发计划文档。
 
