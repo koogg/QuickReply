@@ -52,3 +52,31 @@ def test_preview_cache_uses_html_content_and_skips_large_inputs():
     assert cache.cache_info().hits == 1
     utils.extract_preview('字' * 8193)
     assert cache.cache_info().currsize == 2
+
+
+def test_multi_keyword_search_matches_across_title_body_tags_and_pinyin(monkeypatch):
+    entry = {
+        'title': '极速发货说明',
+        'html_content': '<p>顺丰快递次日达</p>',
+        'tags': ['物流', 'VIP'],
+    }
+    variants = {
+        '顺丰快递次日达': ('sfkdcrd', 'shunfengkuadicirida'),
+        '极速发货说明': ('jsfhsm', 'jisufahuoshuoming'),
+        '物流': ('wl', 'wuliu'),
+        'VIP': ('vip', 'vip'),
+    }
+    monkeypatch.setattr(utils, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(utils, 'get_pinyin_variants', lambda text: variants.get(text, ('', '')))
+
+    assert utils.split_search_terms('  sfkd   VIP  sfkd ') == ['sfkd', 'vip']
+    assert utils.entry_matches(entry, 'sfkd 发货')
+    assert utils.entry_matches(entry, 'jsfhsm vip 次日达')
+    assert not utils.entry_matches(entry, 'sfkd 退款')
+
+
+def test_highlight_span_merging():
+    from widgets.entry_delegate import _find_highlight_spans
+
+    assert _find_highlight_spans('顺丰快递次日达', ['快递', '快递次']) == [(2, 5)]
+    assert _find_highlight_spans('VIP售后VIP', ['vip']) == [(0, 3), (5, 8)]

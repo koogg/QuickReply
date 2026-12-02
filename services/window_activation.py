@@ -8,6 +8,7 @@ SW_RESTORE = 9
 SW_SHOW = 5
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+VK_RETURN = 0x0D
 VK_CONTROL = 0x11
 VK_V = 0x56
 GA_ROOT = 2
@@ -106,6 +107,23 @@ def send_ctrl_v(user32):
         )
         send_input.restype = wintypes.UINT
     return send_input(4, inputs, ctypes.sizeof(_INPUT)) == 4
+
+
+def send_enter(user32):
+    """通过 SendInput 发送一次 Enter 键，成功时返回 True。"""
+    inputs = (_INPUT * 2)(
+        _keyboard_input(VK_RETURN),
+        _keyboard_input(VK_RETURN, KEYEVENTF_KEYUP),
+    )
+    send_input = user32.SendInput
+    if hasattr(send_input, 'argtypes'):
+        send_input.argtypes = (
+            wintypes.UINT,
+            ctypes.POINTER(_INPUT),
+            ctypes.c_int,
+        )
+        send_input.restype = wintypes.UINT
+    return send_input(2, inputs, ctypes.sizeof(_INPUT)) == 2
 
 
 def _get_window_thread_id(hwnd, user32):

@@ -7,7 +7,7 @@ from PyQt6.QtSvg import QSvgRenderer
 
 from utils import get_default_icon
 from widgets.iconfont_paths import PATHS
-from widgets.theme import ACCENT, apply_light_theme
+from widgets.theme import apply_theme, current_theme_colors
 
 
 def configure_application_ui(app):
@@ -16,13 +16,13 @@ def configure_application_ui(app):
     translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
     if translator.load('qtbase_zh_CN', translations):
         app.installTranslator(translator)
-    apply_light_theme(app)
+    apply_theme(app, 'light')
 
 
-@lru_cache(maxsize=len(PATHS))
-def toolbar_icon(name):
+@lru_cache(maxsize=32)
+def _cached_toolbar_icon(name, fill_color):
     svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
-           f'<path fill="{ACCENT}" d="{PATHS[name]}"/></svg>')
+           f'<path fill="{fill_color}" d="{PATHS[name]}"/></svg>')
     renderer = QSvgRenderer(QByteArray(svg.encode('ascii')))
     icon = QIcon()
     for size in (18, 24, 36, 48, 72):
@@ -33,3 +33,7 @@ def toolbar_icon(name):
         painter.end()
         icon.addPixmap(pixmap)
     return icon
+
+
+def toolbar_icon(name):
+    return _cached_toolbar_icon(name, current_theme_colors()['ACCENT'])

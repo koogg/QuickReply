@@ -7,11 +7,19 @@ from html import unescape
 from pathlib import Path
 
 from PyQt6.QtCore import QTimer
-from PyQt6.QtWidgets import QMessageBox, QFileDialog
+from PyQt6.QtWidgets import (
+    QMessageBox, QFileDialog, QDialog, QVBoxLayout, QHBoxLayout,
+    QListWidget, QListWidgetItem, QPushButton, QLabel, QDialogButtonBox,
+)
 
 from config import (
     DATA_FILE, BACKUP_DIR, BACKUP_KEEP_DEFAULT, BACKUP_TIME_DEFAULT,
     MEDIA_BASE_DIR, TRASH_DIR,
+)
+from services.archive_service import (
+    empty_trash_dir, export_backup_zip, import_backup_zip,
+    inspect_backup_zip, list_backup_files, list_trash_files,
+    restore_trash_file,
 )
 from services.data_store import (
     DataValidationError, IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE,
@@ -132,14 +140,37 @@ class DataManagerMixin:
         except OSError as e:
             logger.error('定时备份失败: %s', e)
 
+    def _create_pre_action_snapshot(self):
+        if getattr(self, '_data_write_blocked', False) or not os.path.exists(DATA_FILE):
+            return None
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        backup_path = os.path.join(BACKUP_DIR, f'Date_snapshot_{timestamp}.json')
+        try:
+            os.makedirs(BACKUP_DIR, exist_ok=True)
+            shutil.copy2(DATA_FILE, backup_path)
+            return backup_path
+        except OSError as e:
+            logger.warning('创建操作前快照失败: %s', e)
+            return None
+
     # ---- 导入 / 导出 --------------------------------------------------
+
+    @staticmethod
+    def _sanitize_settings_for_export(settings):
+        cleaned = dict(settings or {})
+        cleaned.pop('ai_api_key', None)
+        return cleaned
 
     def export_data(self):
         path, _ = QFileDialog.getSaveFileName(
             self, '导出数据', '', 'JSON文件 (*.json)')
         if path:
             try:
-                shutil.copy2(DATA_FILE, path)
+                document = build_document(
+                    self.data, self.group_order,
+                    self._sanitize_settings_for_export(self.settings),
+                )
+                atomic_write_json(path, document)
                 QMessageBox.information(self, '导出成功', f'数据已导出到 {path}')
             except Exception as e:
                 QMessageBox.warning(self, '导出失败', str(e))
@@ -215,6 +246,200 @@ class DataManagerMixin:
                 )
             except Exception as e:
                 QMessageBox.warning(self, '导入失败', str(e))
+
+    def export_zip_data(self):
+        default_name = f'QuickReply_backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}.zip'
+        path, _ = QFileDialog.getSaveFileName(
+            self, '导出完整备份包', default_name, 'ZIP 备份包 (*.zip)'
+        )
+        if not path:
+            return
+        try:
+            document = build_document(
+                self.data, self.group_order,
+                self._sanitize_settings_for_export(self.settings),
+            )
+            media_count = export_backup_zip(path, document, MEDIA_BASE_DIR)
+            QMessageBox.information(
+                self, '导出成功',
+                f'完整备份包已导出到 {path}\n共打包 {media_count} 个关联附件。',
+            )
+        except Exception as e:
+            QMessageBox.warning(self, '导出失败', str(e))
+
+    def import_zip_data(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, '导入完整备份包', '', 'ZIP 备份包 (*.zip)'
+        )
+        if not path:
+            return
+        try:
+            doc, _ = inspect_backup_zip(path, MEDIA_BASE_DIR)
+            conflicts = [name for name in doc.get('data', {}) if name in self.data]
+            conflict_strategy = None
+            if conflicts:
+                conflict_strategy = self._ask_import_conflict_strategy(conflicts)
+                if conflict_strategy is None:
+                    return
+
+            self._create_pre_action_snapshot()
+            previous_data = self.data
+            previous_group_order = self.group_order
+            previous_settings = self.settings
+            previous_write_blocked = getattr(self, '_data_write_blocked', False)
+
+            merged_data, merged_order, imported_settings, conflicts, copied = import_backup_zip(
+                path, self.data, self.group_order, MEDIA_BASE_DIR, conflict_strategy,
+            )
+            new_settings = dict(self.settings)
+            runtime_keys = {
+                'trigger_type', 'trigger_key', 'double_key',
+                'dock_enabled', 'dock_position', 'dock_width', 'dock_hotkey',
+                'floating_search_enabled', 'startup_enabled',
+                'backup_enabled', 'backup_time', 'backup_keep',
+                'window_geometry',
+            }
+            for k, v in (imported_settings or {}).items():
+                if k not in runtime_keys:
+                    new_settings[k] = v
+
+            self.data = merged_data
+            self.group_order = merged_order
+            self.settings = new_settings
+            self._data_write_blocked = False
+            if not self.save_data():
+                self.data = previous_data
+                self.group_order = previous_group_order
+                self.settings = previous_settings
+                self._data_write_blocked = previous_write_blocked
+                return
+            self.refresh_group_list()
+            self.refresh_entry_list()
+            QMessageBox.information(
+                self, '导入成功',
+                f'备份包导入完成，共还原/复制 {copied} 个媒体文件。',
+            )
+        except Exception as e:
+            QMessageBox.warning(self, '导入失败', str(e))
+
+    def open_backup_restore_dialog(self, parent=None):
+        items = list_backup_files(BACKUP_DIR)
+        if not items:
+            QMessageBox.information(parent or self, '历史备份', '当前 backup 目录中没有可恢复的备份文件。')
+            return
+        dialog = QDialog(parent or self)
+        dialog.setWindowTitle('从历史备份恢复')
+        dialog.setMinimumSize(460, 320)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel('选择一个历史 JSON 备份（恢复前会自动保留当前快照）：'))
+        lst = QListWidget(dialog)
+        for info in items:
+            ts = datetime.fromtimestamp(info['mtime']).strftime('%Y-%m-%d %H:%M:%S')
+            li = QListWidgetItem(f"{info['name']}  ({self._format_size(info['size'])}, {ts})")
+            li.setData(256, info['path'])
+            lst.addItem(li)
+        lst.setCurrentRow(0)
+        layout.addWidget(lst)
+
+        btns = QDialogButtonBox()
+        restore_btn = btns.addButton('恢复所选备份', QDialogButtonBox.ButtonRole.AcceptRole)
+        btns.addButton('关闭', QDialogButtonBox.ButtonRole.RejectRole)
+        layout.addWidget(btns)
+        btns.rejected.connect(dialog.reject)
+
+        def _do_restore():
+            cur = lst.currentItem()
+            if not cur:
+                return
+            backup_path = cur.data(256)
+            try:
+                obj = load_json_document(backup_path)
+            except Exception as e:
+                QMessageBox.warning(dialog, '备份无效', str(e))
+                return
+            confirm = QMessageBox.question(
+                dialog, '确认恢复',
+                '确定用选中的备份替换当前内存和 Date.json 中的话术数据吗？\n（恢复前会先为当前数据生成一份快照）',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
+            self._create_pre_action_snapshot()
+            self.data = obj['data']
+            self.group_order = obj['group_order']
+            self.settings = obj.get('settings', self.settings)
+            self._data_write_blocked = False
+            if self.save_data():
+                self.refresh_group_list()
+                self.refresh_entry_list()
+                QMessageBox.information(dialog, '恢复成功', '已从所选备份恢复数据。')
+                dialog.accept()
+
+        restore_btn.clicked.connect(_do_restore)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_trash_dialog(self, parent=None):
+        dialog = QDialog(parent or self)
+        dialog.setWindowTitle('媒体回收区管理')
+        dialog.setMinimumSize(480, 340)
+        layout = QVBoxLayout(dialog)
+        info_label = QLabel('以下文件曾因未被话术引用而移入 media_trash/，可按需还原或清空：')
+        layout.addWidget(info_label)
+        lst = QListWidget(dialog)
+        layout.addWidget(lst)
+
+        def _reload():
+            lst.clear()
+            for entry in list_trash_files(TRASH_DIR):
+                li = QListWidgetItem(
+                    f"[{entry['batch']}] {entry['rel_path']}  ({self._format_size(entry['size'])})"
+                )
+                li.setData(256, entry)
+                lst.addItem(li)
+
+        _reload()
+        btn_row = QHBoxLayout()
+        restore_btn = QPushButton('还原选中文件')
+        empty_btn = QPushButton('清空全部回收区')
+        close_btn = QPushButton('关闭')
+        btn_row.addWidget(restore_btn)
+        btn_row.addWidget(empty_btn)
+        btn_row.addStretch()
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
+        def _restore_selected():
+            cur = lst.currentItem()
+            if not cur:
+                return
+            entry = cur.data(256)
+            try:
+                new_rel, _ = restore_trash_file(entry['path'], entry['rel_path'], MEDIA_BASE_DIR)
+                _reload()
+                QMessageBox.information(dialog, '还原成功', f'已还原到 media_files/{new_rel}')
+            except Exception as e:
+                QMessageBox.warning(dialog, '还原失败', str(e))
+
+        def _empty_all():
+            if lst.count() == 0:
+                return
+            confirm = QMessageBox.question(
+                dialog, '确认清空',
+                f'确定永久删除回收区内的 {lst.count()} 个文件吗？此操作不可撤销。',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm == QMessageBox.StandardButton.Yes:
+                removed = empty_trash_dir(TRASH_DIR)
+                _reload()
+                QMessageBox.information(dialog, '已清空', f'已永久删除 {removed} 个文件。')
+
+        restore_btn.clicked.connect(_restore_selected)
+        empty_btn.clicked.connect(_empty_all)
+        close_btn.clicked.connect(dialog.accept)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _ask_import_conflict_strategy(self, conflicts):
         names = '\n'.join(f'• {name}' for name in conflicts[:10])

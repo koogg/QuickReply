@@ -4,16 +4,18 @@ import re
 import shutil
 import uuid
 
-from PyQt6.QtGui import QFont, QImageReader, QTextCursor, QTextFormat
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QColor, QFont, QIcon, QImageReader, QPixmap, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (
-    QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
+    QCheckBox, QComboBox, QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QLineEdit, QDialogButtonBox, QMessageBox, QFileDialog
 )
 
 from widgets.app_ui import toolbar_icon
+from widgets.hotkey_edit import HotkeyLineEdit
 from config import (
-    MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
-    EDITOR_IMAGE_MAX_WIDTH
+    ENTRY_COLORS, MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
+    EDITOR_IMAGE_MAX_WIDTH, SEGMENT_SPLIT_MARKER
 )
 from services.media_paths import resolve_media_path, to_media_relative_path
 from utils import logger
@@ -47,18 +49,51 @@ class CustomTextEdit(QTextEdit):
 
 
 class RichHuashuEditDialog(QDialog):
-    def __init__(self, html_content=None, tags=None, parent=None):
+    def __init__(self, html_content=None, tags=None, parent=None, *,
+                 title='', color='', pinned=False, hotkey='',
+                 conflict_checker=None):
         super().__init__(parent)
+        self._conflict_checker = conflict_checker
         self.setWindowTitle('编辑话术' if html_content else '新建话术')
         self.setWindowIcon(toolbar_icon('edit' if html_content else 'entry'))
         self.setMinimumSize(550, 500)
 
         layout = QVBoxLayout(self)
 
+        meta_layout = QHBoxLayout()
+        meta_layout.addWidget(QLabel('标题:'))
+        self.title_edit = QLineEdit(self)
+        self.title_edit.setPlaceholderText('可选，列表优先显示标题')
+        self.title_edit.setText(title or '')
+        meta_layout.addWidget(self.title_edit, 1)
+
+        meta_layout.addWidget(QLabel('标记色:'))
+        self.color_combo = QComboBox(self)
+        for hex_color, label in ENTRY_COLORS:
+            if hex_color:
+                pixmap = QPixmap(12, 12)
+                pixmap.fill(QColor(hex_color))
+                self.color_combo.addItem(QIcon(pixmap), label, hex_color)
+            else:
+                self.color_combo.addItem(label, '')
+        color_idx = self.color_combo.findData(color or '')
+        self.color_combo.setCurrentIndex(max(0, color_idx))
+        meta_layout.addWidget(self.color_combo)
+
+        self.pinned_check = QCheckBox('置顶常用', self)
+        self.pinned_check.setChecked(bool(pinned))
+        meta_layout.addWidget(self.pinned_check)
+        layout.addLayout(meta_layout)
+
         toolbar_layout = QHBoxLayout()
         self.insert_file_btn = QPushButton(toolbar_icon('attachment'), '插入文件')
         self.insert_file_btn.clicked.connect(lambda: self.insert_file_action())
         toolbar_layout.addWidget(self.insert_file_btn)
+
+        self.insert_split_btn = QPushButton('插入分段符')
+        self.insert_split_btn.setToolTip('发送时在此处按回车分段连续发出')
+        self.insert_split_btn.clicked.connect(self.insert_segment_marker)
+        toolbar_layout.addWidget(self.insert_split_btn)
 
         toolbar_layout.addStretch()
         layout.addLayout(toolbar_layout)
@@ -78,6 +113,19 @@ class RichHuashuEditDialog(QDialog):
         if tags and isinstance(tags, list):
             self.tags_edit.setText(', '.join(tags))
         layout.addWidget(self.tags_edit)
+
+        hotkey_row = QHBoxLayout()
+        hotkey_row.addWidget(QLabel('直达热键:'))
+        self.hotkey_edit = HotkeyLineEdit(self)
+        self.hotkey_edit.setPlaceholderText('可选，多条共用热键可弹出分组候选')
+        self.hotkey_edit.setText(hotkey or '')
+        self.hotkey_edit.textChanged.connect(self._update_hotkey_hint)
+        hotkey_row.addWidget(self.hotkey_edit, 1)
+        self.hotkey_hint_label = QLabel('')
+        self.hotkey_hint_label.setObjectName('helperText')
+        hotkey_row.addWidget(self.hotkey_hint_label)
+        layout.addLayout(hotkey_row)
+        self._update_hotkey_hint(self.hotkey_edit.text())
 
         button_box = QDialogButtonBox()
         save_btn = button_box.addButton('保存', QDialogButtonBox.ButtonRole.AcceptRole)
@@ -205,6 +253,11 @@ class RichHuashuEditDialog(QDialog):
             self.content_edit.setTextCursor(cursor)
             self.content_edit.setCurrentCharFormat(original_format)
 
+    def insert_segment_marker(self):
+        cursor = self.content_edit.textCursor()
+        cursor.insertText(SEGMENT_SPLIT_MARKER)
+        self.content_edit.setTextCursor(cursor)
+
     def insert_file_action(self, file_path=None):
         if file_path is None:
             file_paths, _ = QFileDialog.getOpenFileNames(
@@ -249,8 +302,39 @@ class RichHuashuEditDialog(QDialog):
     def get_tags(self):
         return [t.strip() for t in self.tags_edit.text().split(',') if t.strip()]
 
+    def get_title(self):
+        return self.title_edit.text().strip()
+
+    def get_color(self):
+        return self.color_combo.currentData() or ''
+
+    def is_pinned(self):
+        return self.pinned_check.isChecked()
+
+    def get_hotkey(self):
+        return self.hotkey_edit.text().strip().lower()
+
+    def _update_hotkey_hint(self, text):
+        if not hasattr(self, 'hotkey_hint_label'):
+            return
+        if not text.strip() or not self._conflict_checker:
+            self.hotkey_hint_label.setText('')
+            return
+        kind, info = self._conflict_checker(text.strip())
+        if kind == 'system':
+            self.hotkey_hint_label.setText(f'⚠ {info}')
+        elif kind == 'shared':
+            self.hotkey_hint_label.setText(f'将与 {len(info)} 条话术共用分组候选')
+        else:
+            self.hotkey_hint_label.setText('')
+
     def accept_dialog(self):
         if not self.content_edit.toPlainText().strip():
             QMessageBox.warning(self, '提示', '话术内容不能为空')
             return
+        if self._conflict_checker and self.get_hotkey():
+            kind, info = self._conflict_checker(self.get_hotkey())
+            if kind == 'system':
+                QMessageBox.warning(self, '热键冲突', f'{info}，请更换其它热键组合或清空。')
+                return
         super().accept()

@@ -3,8 +3,8 @@ import os
 from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
 from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QLineEdit, QMenu,
-    QListWidget, QListWidgetItem, QApplication
+    QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
+    QListWidget, QListWidgetItem, QApplication, QComboBox, QPushButton
 )
 
 from widgets.app_ui import toolbar_icon
@@ -13,8 +13,11 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from utils import extract_preview, truncate_preview, entry_matches, make_entry_label
+from utils import extract_preview, truncate_preview, entry_matches, make_entry_label, split_search_terms
+from widgets.entry_delegate import EntryDelegate
 from widgets.theme import SEARCH_HINT
+from services.group_tree import format_group_display
+from services.process_matcher import get_window_process_name, matches_process_filter
 from services.window_filters import is_shell_surface_window
 from services.window_activation import get_focused_window
 
@@ -46,6 +49,7 @@ class FloatingSearchWidget(QWidget):
         self._orientation = None
         self._last_x = -1
         self._last_y = -1
+        self._standby_hidden = False
         self.init_ui()
 
         self.position_timer = QTimer(self)
@@ -68,15 +72,32 @@ class FloatingSearchWidget(QWidget):
         self.main_layout.setContentsMargins(0, 0, 0, 0)
         self.main_layout.setSpacing(0)
 
+        self.right_header_widget = QWidget(self)
+        header_layout = QHBoxLayout(self.right_header_widget)
+        header_layout.setContentsMargins(4, 4, 4, 2)
+        header_layout.setSpacing(4)
+        self.group_combo = QComboBox(self.right_header_widget)
+        self.group_combo.currentIndexChanged.connect(self._on_group_filter_changed)
+        header_layout.addWidget(self.group_combo, 1)
+        self.pin_btn = QPushButton('📌', self.right_header_widget)
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setFixedSize(26, 24)
+        self.pin_btn.setToolTip('固定当前位置，不随聊天窗口移动')
+        header_layout.addWidget(self.pin_btn)
+        self.right_header_widget.hide()
+        self.main_layout.addWidget(self.right_header_widget)
+
         self.search_edit = QLineEdit(self)
         self.search_edit.addAction(toolbar_icon('search'), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.installEventFilter(self)
         self.search_edit.returnPressed.connect(self.on_enter_pressed)
         self.search_edit.textChanged.connect(self.on_search_text_changed)
         self.main_layout.addWidget(self.search_edit)
 
         self.result_list = QListWidget()
+        self.result_list.setItemDelegate(EntryDelegate(self.result_list))
         self.result_list.itemClicked.connect(self._on_item_clicked)
         self.result_list.installEventFilter(self)
         self.result_list.hide()
@@ -111,6 +132,8 @@ class FloatingSearchWidget(QWidget):
             self.setMinimumHeight(200)
             self.setMaximumHeight(800)
             self.search_edit.setFixedHeight(30)
+            self.refresh_groups()
+            self.right_header_widget.show()
             if self.main_layout.indexOf(self.result_list) == -1:
                 self.main_layout.addWidget(self.result_list)
             self.result_list.show()
@@ -119,6 +142,7 @@ class FloatingSearchWidget(QWidget):
                 self.results_menu.deleteLater()
                 self.results_menu = None
         else:
+            self.right_header_widget.hide()
             self.setMinimumSize(200, 30)
             self.setMaximumSize(5000, 30)
             self.resize(self.width(), 30)
@@ -127,6 +151,27 @@ class FloatingSearchWidget(QWidget):
             if self.main_layout.indexOf(self.result_list) != -1:
                 self.main_layout.removeWidget(self.result_list)
             self.result_list.hide()
+
+    def refresh_groups(self):
+        """同步主窗口分组列表到右侧吸附栏下拉框。"""
+        if not hasattr(self, 'group_combo'):
+            return
+        prev_data = self.group_combo.currentData()
+        self.group_combo.blockSignals(True)
+        self.group_combo.clear()
+        self.group_combo.addItem('全部分组', '')
+        self.group_combo.addItem('★ 常用', '__favorites__')
+        if self.parent_app:
+            for g in getattr(self.parent_app, 'group_order', []):
+                if g in self.parent_app.data:
+                    self.group_combo.addItem(format_group_display(g, len(self.parent_app.data[g])), g)
+        idx = self.group_combo.findData(prev_data)
+        self.group_combo.setCurrentIndex(max(0, idx))
+        self.group_combo.blockSignals(False)
+
+    def _on_group_filter_changed(self):
+        if self._orientation == '右侧':
+            self._refresh_result_list()
 
     def _enforce_right_width(self):
         target = (
@@ -140,15 +185,18 @@ class FloatingSearchWidget(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._standby_hidden = False
         pos = self.parent_app.settings.get('dock_position', '底部') if self.parent_app else '底部'
         self.set_orientation(pos)
         if self._orientation == '右侧':
+            self.refresh_groups()
             self._refresh_result_list()
         self.position_timer.start(100)
         self.update_position()
 
-    def hideEvent(self, event):
-        super().hideEvent(event)
+    def stop_dock(self):
+        """真正关闭吸附（非进程过滤待机隐藏），停止所有后台定时器。"""
+        self._standby_hidden = False
         self.position_timer.stop()
         self.search_timer.stop()
         self._flush_dock_width()
@@ -159,6 +207,21 @@ class FloatingSearchWidget(QWidget):
         self.search_edit.clear()
         self.result_list.clear()
         self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
+        self.hide()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if not self._standby_hidden:
+            self.position_timer.stop()
+            self.search_edit.clear()
+            self.result_list.clear()
+            self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
+        self.search_timer.stop()
+        self._flush_dock_width()
+        if self.results_menu:
+            self.results_menu.close()
+            self.results_menu.deleteLater()
+            self.results_menu = None
         self._last_x = self._last_y = None
         self._resizing = False
         self.unsetCursor()
@@ -173,6 +236,26 @@ class FloatingSearchWidget(QWidget):
             if is_shell_surface_window(hwnd, win32gui):
                 return
             if win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
+                return
+
+            settings = getattr(self.parent_app, 'settings', {}) if self.parent_app else {}
+            filter_mode = settings.get('dock_filter_mode', 'all')
+            if filter_mode != 'all' and not self.pin_btn.isChecked():
+                proc_name = get_window_process_name(hwnd)
+                if not matches_process_filter(proc_name, filter_mode, settings.get('dock_target_processes', [])):
+                    if self.isVisible():
+                        self._standby_hidden = True
+                        self.hide()
+                    return
+            if self._standby_hidden:
+                self._standby_hidden = False
+                self.show()
+
+            self.last_tracked_hwnd = hwnd
+            self.last_tracked_focus_hwnd = get_focused_window(
+                hwnd, win32gui, windll.user32
+            )
+            if self._orientation == '右侧' and self.pin_btn.isChecked():
                 return
 
             rect = wintypes.RECT()
@@ -237,11 +320,6 @@ class FloatingSearchWidget(QWidget):
                 self._last_x = x
                 self._last_y = y
                 self.move(x, y)
-
-            self.last_tracked_hwnd = hwnd
-            self.last_tracked_focus_hwnd = get_focused_window(
-                hwnd, win32gui, windll.user32
-            )
         except Exception as e:
             # 多显示器坐标系敏感，吞异常会导致问题难定位，至少打个日志
             try:
@@ -272,37 +350,69 @@ class FloatingSearchWidget(QWidget):
         else:
             self._show_menu_results()
 
-    def _collect_results(self, limit=None):
+    def _collect_results(self, limit=None, *, group_filter=None):
         results = []
         if limit is not None and limit <= 0:
             return results
-        for group_name in self.parent_app.group_order:
+        favorites_only = (group_filter == '__favorites__')
+        if group_filter and not favorites_only and not self.pending_search_text:
+            groups = [group_filter]
+        else:
+            groups = self.parent_app.group_order
+        for group_name in groups:
             if group_name not in self.parent_app.data:
                 continue
             for i, entry in enumerate(self.parent_app.data[group_name]):
+                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
+                    continue
                 plain_text_raw = extract_preview(entry.get('html_content', ''))
                 if not entry_matches(entry, self.pending_search_text,
                                      plain=plain_text_raw):
                     continue
                 tags_list = entry.get('tags', [])
-                preview = truncate_preview(plain_text_raw, MENU_PREVIEW_LENGTH)
+                title = (entry.get('title', '') or '').strip()
+                preview = truncate_preview(title if title else plain_text_raw, MENU_PREVIEW_LENGTH)
                 results.append({'group': group_name, 'index': i, 'data': entry,
                                 'preview': preview, 'tags': tags_list})
-                if limit is not None and len(results) >= limit:
+                if limit is not None and not favorites_only and len(results) >= limit:
                     return results
+        if favorites_only:
+            results.sort(
+                key=lambda r: (
+                    bool(r['data'].get('pinned')),
+                    int(r['data'].get('use_count', 0) or 0),
+                    r['data'].get('last_used_at', ''),
+                ),
+                reverse=True,
+            )
+            if limit is not None:
+                results = results[:limit]
         return results
 
     def _refresh_result_list(self):
-        results = self._collect_results(30)
+        group_filter = self.group_combo.currentData() if hasattr(self, 'group_combo') else ''
+        limit = 200 if (group_filter and not self.pending_search_text) else 50
+        results = self._collect_results(limit, group_filter=group_filter)
+        terms = split_search_terms(self.pending_search_text)
+        show_group = bool(self.pending_search_text or not group_filter or group_filter == '__favorites__')
         self.result_list.blockSignals(True)
         self.result_list.clear()
-        for r in results:
+        for row_idx, r in enumerate(results):
+            entry = r['data']
             item = QListWidgetItem(
                 make_entry_label(r['preview'], r['group'], r['tags'],
-                                 show_group=True))
+                                 show_group=show_group))
             item.setData(Qt.ItemDataRole.UserRole, r['index'])
             item.setData(Qt.ItemDataRole.UserRole + 1, r['group'])
-            item.setToolTip(r['data'].get('html_content', ''))
+            details = ([r['group']] if show_group else []) + [f'#{tag}' for tag in r['tags']]
+            item.setData(EntryDelegate.PREVIEW, r['preview'])
+            item.setData(EntryDelegate.DETAILS, '  '.join(details))
+            item.setData(EntryDelegate.COLOR, entry.get('color', ''))
+            item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
+            item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
+            if row_idx < 9:
+                item.setData(EntryDelegate.INDEX_PREFIX, f'{row_idx + 1}. ')
+            item.setToolTip(entry.get('html_content', ''))
             self.result_list.addItem(item)
         self.result_list.blockSignals(False)
 
@@ -320,7 +430,7 @@ class FloatingSearchWidget(QWidget):
             action = self.results_menu.addAction(
                 make_entry_label(r['preview'], r['group'], r['tags'],
                                  show_group=True))
-            action.setData(r['data'].get('html_content', ''))
+            action.setData((r['group'], r['index'], r['data'].get('html_content', '')))
             action.triggered.connect(self._on_menu_selected)
         global_pos = self.mapToGlobal(QPoint(0, 0))
         menu_height = self.results_menu.sizeHint().height()
@@ -335,6 +445,13 @@ class FloatingSearchWidget(QWidget):
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.KeyPress:
             key = event.key()
+            mods = event.modifiers()
+            if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
+                digit_idx = key - Qt.Key.Key_1
+                if (mods & Qt.KeyboardModifier.AltModifier) or obj == self.result_list:
+                    if digit_idx < self.result_list.count():
+                        self._send_item(self.result_list.item(digit_idx))
+                    return True
             if obj == self.result_list:
                 if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                     item = self.result_list.currentItem()
@@ -356,7 +473,13 @@ class FloatingSearchWidget(QWidget):
     def _on_menu_selected(self):
         action = self.sender()
         if action:
-            html = action.data()
+            payload = action.data()
+            if isinstance(payload, tuple) and len(payload) == 3:
+                group, idx, html = payload
+                if hasattr(self.parent_app, 'record_entry_usage'):
+                    self.parent_app.record_entry_usage(group, idx)
+            else:
+                html = payload
             if html and self.last_tracked_hwnd:
                 self.parent_app._do_paste_text(
                     html,
@@ -374,6 +497,8 @@ class FloatingSearchWidget(QWidget):
         entries = self.parent_app.data.get(group, [])
         if 0 <= idx < len(entries):
             html = entries[idx].get('html_content', '')
+            if hasattr(self.parent_app, 'record_entry_usage'):
+                self.parent_app.record_entry_usage(group, idx)
             if html and self.last_tracked_hwnd:
                 self.parent_app._do_paste_text(
                     html,

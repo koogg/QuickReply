@@ -1,3 +1,4 @@
+from datetime import datetime
 from functools import lru_cache
 
 import sys
@@ -119,19 +120,46 @@ def get_pinyin_variants(text):
         return '', ''
 
 
+def get_entry_preview(entry, max_len=None):
+    """优先返回话术标题，无标题时提取 HTML 正文预览。"""
+    if isinstance(entry, dict):
+        title = entry.get('title', '')
+        if isinstance(title, str) and title.strip():
+            text = title.strip()
+            return text if max_len is None else truncate_preview(text, max_len)
+        html = entry.get('html_content', '')
+    else:
+        html = ''
+    return extract_preview(html, max_len=max_len)
+
+
+def record_entry_usage(entry):
+    """递增话术使用次数并记录最近使用时间。"""
+    if not isinstance(entry, dict):
+        return
+    current = entry.get('use_count', 0)
+    if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+        current = 0
+    entry['use_count'] = current + 1
+    entry['last_used_at'] = datetime.now().isoformat(timespec='seconds')
+
+
 def get_entry_pinyin_cache(entry, *, plain=None):
-    """缓存话术 entry 的全文 / 标签拼音，避免每次搜索都重算。
+    """缓存话术 entry 的标题 / 全文 / 标签拼音，避免每次搜索都重算。
     缓存写入到 entry['_pinyin']，须由 save_data 在落盘前剔除。"""
     cache = entry.get('_pinyin')
-    if cache is not None:
+    if cache is not None and 'title' in cache:
         return cache
-    cache = {'sp': '', 'qp': '', 'tags': []}
+    cache = {'sp': '', 'qp': '', 'title': ('', ''), 'tags': []}
     if PINYIN_AVAILABLE:
         if plain is None:
             plain = extract_preview(entry.get('html_content', ''))
         sp, qp = get_pinyin_variants(plain)
         cache['sp'] = sp
         cache['qp'] = qp
+        title = entry.get('title', '')
+        if isinstance(title, str) and title.strip():
+            cache['title'] = get_pinyin_variants(title.strip())
         for tag in entry.get('tags', []):
             ts, tq = get_pinyin_variants(tag)
             cache['tags'].append((ts, tq))
@@ -140,31 +168,61 @@ def get_entry_pinyin_cache(entry, *, plain=None):
 
 
 def invalidate_entry_pinyin_cache(entry):
-    """在 entry 内容 / 标签发生变更后调用，使拼音缓存失效。"""
+    """在 entry 内容 / 标题 / 标签发生变更后调用，使拼音缓存失效。"""
     if isinstance(entry, dict):
         entry.pop('_pinyin', None)
 
 
+def split_search_terms(term):
+    """按空白拆分搜索词并去重，返回小写关键词列表。"""
+    if not term or not isinstance(term, str):
+        return []
+    seen = []
+    for part in term.strip().lower().split():
+        if part and part not in seen:
+            seen.append(part)
+    return seen
+
+
+def _token_matches_entry(token, lower, title_lower, tag_str, cache):
+    if token in lower or token in title_lower or token in tag_str:
+        return True
+    if cache is None:
+        return False
+    if token in cache['sp'] or token in cache['qp']:
+        return True
+    ts_title, tq_title = cache.get('title', ('', ''))
+    if token in ts_title or token in tq_title:
+        return True
+    for ts, tq in cache['tags']:
+        if token in ts or token in tq:
+            return True
+    return False
+
+
 def entry_matches(entry, term, *, plain=None):
-    """判断 entry 是否匹配搜索 term（含拼音）。"""
-    if not term:
+    """判断 entry 是否匹配全部搜索关键词（含标题、正文、标签及拼音）。"""
+    tokens = split_search_terms(term)
+    if not tokens:
         return True
     if plain is None:
         plain = extract_preview(entry.get('html_content', ''))
+    title = entry.get('title', '') or ''
     lower = plain.lower()
+    title_lower = title.lower()
     tags = entry.get('tags', [])
     tag_str = ' '.join(tags).lower()
-    if term in lower or term in tag_str:
-        return True
-    if not PINYIN_AVAILABLE:
-        return False
-    cache = get_entry_pinyin_cache(entry, plain=plain)
-    if term in cache['sp'] or term in cache['qp']:
-        return True
-    for ts, tq in cache['tags']:
-        if term in ts or term in tq:
-            return True
-    return False
+    cache = None
+    for token in tokens:
+        if _token_matches_entry(token, lower, title_lower, tag_str, None):
+            continue
+        if not PINYIN_AVAILABLE:
+            return False
+        if cache is None:
+            cache = get_entry_pinyin_cache(entry, plain=plain)
+        if not _token_matches_entry(token, lower, title_lower, tag_str, cache):
+            return False
+    return True
 
 
 def make_entry_label(preview, group_name, tags, *, show_group=False):

@@ -102,3 +102,41 @@ class HotKeyListenerThread(QThread):
                 self.listener.stop()
             except Exception as e:
                 logger.error('停止监听器时出错: %s', e)
+
+
+class EntryHotKeysThread(QThread):
+    """监听绑定到单条或同组话术的全局快捷键。"""
+
+    entry_hotkey_triggered = pyqtSignal(str)
+
+    def __init__(self, hotkeys, parent=None):
+        super().__init__(parent)
+        self.hotkeys = [hk for hk in dict.fromkeys(hotkeys or []) if hk]
+        self.listener = None
+        self._is_running = True
+
+    def run(self):
+        if not HAS_PYNPUT or not self.hotkeys:
+            return
+
+        def make_callback(hk):
+            def _cb():
+                if self._is_running:
+                    self.entry_hotkey_triggered.emit(hk)
+            return _cb
+
+        mapping = {hk: make_callback(hk) for hk in self.hotkeys}
+        try:
+            with pynput_keyboard.GlobalHotKeys(mapping) as listener:
+                self.listener = listener
+                listener.join()
+        except Exception as e:
+            logger.error('话术快捷键监听启动失败: %s', e)
+
+    def stop_listener(self):
+        self._is_running = False
+        if self.listener:
+            try:
+                self.listener.stop()
+            except Exception as e:
+                logger.error('停止话术快捷键监听器时出错: %s', e)

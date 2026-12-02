@@ -15,6 +15,8 @@ LIST_PREVIEW_LENGTH = 45
 EDITOR_IMAGE_MAX_WIDTH = 50           # 编辑器内 img 显示宽度（仅用于显示，不写入保存内容）
 PASTE_TEXT_DELAY_MS = 80              # 分段文本粘贴后处理下一项的间隔(ms)
 PASTE_FILE_DELAY_MS = 250             # 文件粘贴后处理下一项的间隔(ms)
+PASTE_ENTER_DELAY_MS = 120            # 分段回车发送后处理下一段的间隔(ms)
+SEGMENT_SPLIT_MARKER = '[分段]'       # 话术内多条连续发送的分段标记
 BACKUP_TIME_DEFAULT = '12:00'
 BACKUP_KEEP_DEFAULT = 10
 BACKUP_KEEP_MIN = 1
@@ -23,3 +25,16 @@ SETTINGS_DOCK_WIDTH_DEFAULT = 260
 SETTINGS_DOCK_WIDTH_MIN = 120
 SETTINGS_DOCK_WIDTH_MAX = 600
 SETTINGS_DOCK_SAVE_DELAY_MS = 300     # 拖拽调整 dock 宽度时延迟写盘的间隔
+
+ENTRY_COLORS = (
+    ('', '无颜色'),
+    ('#285b79', '海蓝'),
+    ('#2e7d32', '翠绿'),
+    ('#d97706', '琥珀'),
+    ('#c62828', '朱红'),
+    ('#6a1b9a', '紫罗兰'),
+    ('#00838f', '青碧'),
+    ('#ad1457', '玫红'),
+    ('#4e342e', '咖啡'),
+    ('#455a64', '铁灰'),
+)

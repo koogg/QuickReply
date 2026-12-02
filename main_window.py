@@ -1,5 +1,7 @@
+import ctypes
 import os
 import sys
+import uuid
 import winreg
 
 from PyQt6.QtCore import QSize, Qt
@@ -7,26 +9,83 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
     QListWidgetItem, QPushButton, QLabel, QInputDialog,
     QMessageBox, QSplitter, QSystemTrayIcon, QMenu,
-    QLineEdit, QApplication, QAbstractItemView
+    QLineEdit, QApplication, QAbstractItemView, QDialog,
+    QComboBox, QDialogButtonBox, QFormLayout
 )
 from PyQt6.QtGui import QAction, QIcon
 
 from config import APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH
 from utils import (
     extract_preview, truncate_preview, entry_matches, make_entry_label,
-    invalidate_entry_pinyin_cache, logger
+    invalidate_entry_pinyin_cache, get_entry_preview, record_entry_usage,
+    split_search_terms, logger
 )
-from listeners.hotkey_listener import HotKeyListenerThread
+from listeners.hotkey_listener import HotKeyListenerThread, EntryHotKeysThread
+from services.group_tree import (
+    GROUP_SEP, delete_group_tree, format_group_display,
+    insert_subgroup_order, move_group_block, rename_group_tree,
+    split_group_path,
+)
+from services.hotkey_registry import collect_entry_hotkeys, find_hotkey_conflicts
+from services.stats_service import clear_usage_stats, record_daily_send
+from services.window_activation import get_focused_window
 from widgets.app_ui import toolbar_icon
 from widgets.entry_delegate import EntryDelegate
-from widgets.theme import SEARCH_HINT
+from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
+from widgets.theme import SEARCH_HINT, apply_theme
 from widgets.editor import RichHuashuEditDialog
-from widgets.quick_select import QuickSelectPopup
+from widgets.quick_select import QuickSelectPopup, HotkeyGroupPopup
 from widgets.search_widget import FloatingSearchWidget
 from widgets.title_bar import CustomTitleBar
 from widgets.settings_dialog import SettingsDialog
 from widgets.data_manager import DataManagerMixin
 from widgets.paste_controller import PasteControllerMixin
+
+
+class AddGroupDialog(QDialog):
+    """新建分组弹窗：默认创建一级分组，也可选择所属一级分组创建二级子分组。"""
+
+    def __init__(self, top_groups, parent=None, *, default_parent=''):
+        super().__init__(parent)
+        self.setWindowTitle('新建分组')
+        self.setWindowIcon(toolbar_icon('group'))
+        self.setMinimumWidth(320)
+
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.parent_combo = QComboBox(self)
+        self.parent_combo.addItem('无（添加一级分组）', '')
+        for g in top_groups:
+            self.parent_combo.addItem(g, g)
+        if default_parent:
+            idx = self.parent_combo.findData(default_parent)
+            self.parent_combo.setCurrentIndex(max(0, idx))
+        form.addRow('所属层级:', self.parent_combo)
+
+        self.name_edit = QLineEdit(self)
+        self.name_edit.setPlaceholderText('请输入分组名称')
+        form.addRow('分组名称:', self.name_edit)
+        layout.addLayout(form)
+
+        button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        layout.addWidget(button_box)
+        self.name_edit.setFocus()
+
+    def setTextValue(self, text):
+        self.name_edit.setText(text)
+
+    def textValue(self):
+        return self.name_edit.text()
+
+    def parentGroup(self):
+        return self.parent_combo.currentData() or ''
 
 
 class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
@@ -40,7 +99,10 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.settings = {}
         self.hotkey_listener = None
         self.dock_hotkey_listener = None
+        self.entry_hotkey_listener = None
         self.quick_popup = None
+        self.hotkey_group_popup = None
+        self._hotkeys_active = False
         self.floating_search = None
         self._paste_target_hwnd = None
         self._paste_target_focus_hwnd = None
@@ -50,6 +112,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
         self.init_ui()
         self.load_data()
+        self._apply_appearance()
         self._restore_geometry()
         self._setup_hotkey()
         self._setup_tray()
@@ -88,6 +151,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.group_list.setAcceptDrops(True)
         self.group_list.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
         self.group_list.dropEvent = self._group_drop_event
+        self.group_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.group_list.customContextMenuRequested.connect(self._show_group_context_menu)
         self.group_list.setAccessibleName('分组')
         left_layout.addWidget(self.group_list)
 
@@ -107,11 +172,19 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(4, 0, 0, 0)
 
+        search_row = QHBoxLayout()
+        search_row.setSpacing(4)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._on_search_text_changed)
-        right_layout.addWidget(self.search_edit)
+        search_row.addWidget(self.search_edit, 1)
+        self.favorite_filter_btn = QPushButton('★ 常用')
+        self.favorite_filter_btn.setCheckable(True)
+        self.favorite_filter_btn.setToolTip('只看置顶或使用过的话术（按常用度排序）')
+        self.favorite_filter_btn.toggled.connect(lambda _: self.refresh_entry_list())
+        search_row.addWidget(self.favorite_filter_btn)
+        right_layout.addLayout(search_row)
 
         self.entry_list = QListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
@@ -135,6 +208,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.move_up_btn = self._tool_button(entry_btn_layout, '↑', '话术上移', lambda: self._move_entry(-1))
         self.move_down_btn = self._tool_button(entry_btn_layout, '↓', '话术下移', lambda: self._move_entry(1))
         entry_btn_layout.addStretch()
+        self.ai_btn = self._tool_button(entry_btn_layout, 'AI', 'AI 辅助回复', self.open_ai_reply_dialog)
         # 设置入口（含导出/导入/清理）
         self.settings_btn = self._tool_button(entry_btn_layout, toolbar_icon('settings'), '设置', self.open_settings)
         right_layout.addLayout(entry_btn_layout)
@@ -195,8 +269,11 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         return None
 
     def _setup_hotkey(self):
+        self._hotkeys_active = True
         self.hotkey_listener = self._stop_listener(self.hotkey_listener)
         self.dock_hotkey_listener = self._stop_listener(self.dock_hotkey_listener)
+        self.entry_hotkey_listener = self._stop_listener(getattr(self, 'entry_hotkey_listener', None))
+        self.entry_hotkey_listener = self._stop_listener(getattr(self, 'entry_hotkey_listener', None))
 
         self.hotkey_listener = HotKeyListenerThread(self.settings, self)
         self.hotkey_listener.hotkey_triggered.connect(self.on_hotkey_triggered)
@@ -210,6 +287,43 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             self.dock_hotkey_listener = HotKeyListenerThread(dock_settings, self)
             self.dock_hotkey_listener.hotkey_triggered.connect(self._toggle_dock_hotkey)
             self.dock_hotkey_listener.start()
+
+        entry_hotkeys = list(collect_entry_hotkeys(self.data, self.group_order).keys())
+        if entry_hotkeys:
+            self.entry_hotkey_listener = EntryHotKeysThread(entry_hotkeys, self)
+            self.entry_hotkey_listener.entry_hotkey_triggered.connect(self.on_entry_hotkey_triggered)
+            self.entry_hotkey_listener.start()
+
+    def on_entry_hotkey_triggered(self, hotkey_str):
+        matches = collect_entry_hotkeys(self.data, self.group_order).get(hotkey_str, [])
+        if not matches:
+            return
+        try:
+            import win32gui
+            target_hwnd = win32gui.GetForegroundWindow()
+            target_focus_hwnd = get_focused_window(
+                target_hwnd, win32gui, ctypes.windll.user32
+            )
+        except Exception:
+            target_hwnd = None
+            target_focus_hwnd = None
+        if len(matches) == 1:
+            group, idx, entry = matches[0]
+            self.record_entry_usage(group, idx)
+            self._do_paste_text(
+                entry.get('html_content', ''),
+                target_hwnd=target_hwnd,
+                target_focus_hwnd=target_focus_hwnd,
+            )
+        else:
+            if not getattr(self, 'hotkey_group_popup', None):
+                self.hotkey_group_popup = HotkeyGroupPopup(self)
+            self.hotkey_group_popup.show_candidates(
+                hotkey_str,
+                matches,
+                target_hwnd=target_hwnd,
+                target_focus_hwnd=target_focus_hwnd,
+            )
 
     def on_hotkey_triggered(self):
         if not self.quick_popup:
@@ -240,7 +354,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             self.floating_search.raise_()
         else:
             if self.floating_search:
-                self.floating_search.hide()
+                self.floating_search.stop_dock()
 
     def _setup_tray(self):
         self.tray_icon = QSystemTrayIcon(self.windowIcon(), self)
@@ -280,11 +394,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
     def stop_background_tasks(self):
         if self.floating_search:
-            self.floating_search.hide()
+            self.floating_search.stop_dock()
         if self._backup_timer:
             self._backup_timer.stop()
         self.hotkey_listener = self._stop_listener(self.hotkey_listener)
         self.dock_hotkey_listener = self._stop_listener(self.dock_hotkey_listener)
+        self.entry_hotkey_listener = self._stop_listener(getattr(self, 'entry_hotkey_listener', None))
 
     def closeEvent(self, event):
         self.save_data()
@@ -336,11 +451,13 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             if group in self.data:
                 if group == selected_group:
                     selected_row = self.group_list.count()
-                item = QListWidgetItem(f'{group} ({len(self.data[group])})')
+                item = QListWidgetItem(format_group_display(group, len(self.data[group])))
                 item.setData(self.GROUP_ROLE, group)
                 self.group_list.addItem(item)
         self.group_list.setCurrentRow(selected_row)
         self.group_list.blockSignals(False)
+        if getattr(self, 'floating_search', None):
+            self.floating_search.refresh_groups()
         self.on_group_selected()
 
     def get_current_group(self):
@@ -355,35 +472,64 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def refresh_entry_list(self, filter_text=None):
         if filter_text is None:
             filter_text = self.search_edit.text().strip().lower()
+        favorites_only = bool(getattr(self, 'favorite_filter_btn', None) and self.favorite_filter_btn.isChecked())
         self.entry_list.blockSignals(True)
         self.entry_list.clear()
         current_group = self.get_current_group()
-        groups = self.group_order if filter_text else [current_group]
+        groups = self.group_order if (filter_text or favorites_only) else [current_group]
+        matched = []
         for group in groups:
             if group not in self.data:
                 continue
             for i, entry in enumerate(self.data[group]):
+                if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
+                    continue
                 html = entry.get('html_content', '')
                 plain = extract_preview(html)
                 if not entry_matches(entry, filter_text, plain=plain):
                     continue
-                preview = truncate_preview(plain, LIST_PREVIEW_LENGTH)
-                item = QListWidgetItem(make_entry_label(
-                    preview,
-                    group, entry.get('tags', []),
-                    show_group=bool(filter_text),
-                ))
-                item.setData(Qt.ItemDataRole.UserRole, i)
-                item.setData(self.ENTRY_GROUP_ROLE, group)
-                details = ([group] if filter_text else []) + [f'#{tag}' for tag in entry.get('tags', [])]
-                item.setData(EntryDelegate.PREVIEW, preview)
-                item.setData(EntryDelegate.DETAILS, '  '.join(details))
-                item.setToolTip(html)
-                self.entry_list.addItem(item)
+                matched.append((group, i, entry))
+        if favorites_only:
+            matched.sort(
+                key=lambda item: (
+                    bool(item[2].get('pinned')),
+                    int(item[2].get('use_count', 0) or 0),
+                    item[2].get('last_used_at', ''),
+                ),
+                reverse=True,
+            )
+        for group, i, entry in matched:
+            html = entry.get('html_content', '')
+            preview = get_entry_preview(entry, LIST_PREVIEW_LENGTH)
+            show_group = bool(filter_text or favorites_only)
+            item = QListWidgetItem(make_entry_label(
+                preview,
+                group, entry.get('tags', []),
+                show_group=show_group,
+            ))
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            item.setData(self.ENTRY_GROUP_ROLE, group)
+            use_count = int(entry.get('use_count', 0) or 0)
+            details = ([group] if show_group else []) + [f'#{tag}' for tag in entry.get('tags', [])]
+            if entry.get('hotkey'):
+                details.append(f'[{entry["hotkey"]}]')
+            if use_count > 0:
+                details.append(f'已用{use_count}次')
+            item.setData(EntryDelegate.PREVIEW, preview)
+            item.setData(EntryDelegate.DETAILS, '  '.join(details))
+            item.setData(EntryDelegate.COLOR, entry.get('color', ''))
+            item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
+            item.setData(EntryDelegate.USE_COUNT, use_count)
+            item.setData(EntryDelegate.HIGHLIGHT_TERMS, split_search_terms(filter_text))
+            item.setToolTip(html)
+            self.entry_list.addItem(item)
         self.entry_list.blockSignals(False)
         empty = self.entry_list.count() == 0
-        self.empty_label.setText('没有找到匹配的话术' if filter_text else
-                                 '点击下方编辑图标，添加第一条话术' if current_group else '先新建一个分组，再添加话术')
+        self.empty_label.setText(
+            '暂无置顶或常用话术' if favorites_only and not filter_text else
+            '没有找到匹配的话术' if filter_text else
+            '点击下方编辑图标，添加第一条话术' if current_group else '先新建一个分组，再添加话术'
+        )
         self.empty_label.setVisible(empty)
         self.entry_list.setVisible(not empty)
         self._update_actions()
@@ -402,10 +548,56 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         dialog.deleteLater()
         return name, accepted
 
-    def add_group(self):
-        name, ok = self._group_name_dialog()
-        if ok and name.strip():
-            name = name.strip()
+    def _top_level_groups(self):
+        return [
+            g for g in self.group_order
+            if g in self.data and split_group_path(g)[0] is None
+        ]
+
+    def _show_group_context_menu(self, pos):
+        item = self.group_list.itemAt(pos)
+        menu = QMenu(self)
+        add_top_action = menu.addAction('新建一级分组')
+        add_top_action.triggered.connect(lambda: self.add_group(default_parent=''))
+        add_sub_action = None
+        rename_action = None
+        delete_action = None
+        if item:
+            self.group_list.setCurrentItem(item)
+            group = item.data(self.GROUP_ROLE)
+            parent, _ = split_group_path(group)
+            parent_name = parent if parent is not None else group
+            add_sub_action = menu.addAction(f'在「{parent_name}」下新建子分组')
+            add_sub_action.triggered.connect(lambda: self.add_group(default_parent=parent_name))
+            menu.addSeparator()
+            rename_action = menu.addAction('重命名分组')
+            rename_action.triggered.connect(self.rename_group)
+            delete_action = menu.addAction('删除分组')
+            delete_action.triggered.connect(self.delete_group)
+        menu.exec(self.group_list.mapToGlobal(pos))
+
+    def add_group(self, checked=False, *, default_parent=''):
+        dialog = AddGroupDialog(
+            self._top_level_groups(), parent=self, default_parent=default_parent,
+        )
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        name = dialog.textValue().strip()
+        parent_name = dialog.parentGroup()
+        dialog.deleteLater()
+        if not accepted or not name:
+            return
+        if GROUP_SEP in name:
+            QMessageBox.warning(self, '提示', f'分组名称不能包含“{GROUP_SEP}”')
+            return
+        if parent_name:
+            full_name = f'{parent_name}{GROUP_SEP}{name}'
+            if full_name in self.data:
+                QMessageBox.warning(self, '提示', '该二级分组已存在')
+                return
+            new_order = insert_subgroup_order(self.group_order, parent_name, full_name)
+            if self._commit_groups({**self.data, full_name: []}, new_order):
+                self.refresh_group_list(full_name)
+        else:
             if name in self.data:
                 QMessageBox.warning(self, '提示', '分组已存在')
                 return
@@ -416,43 +608,42 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         old_name = self.get_current_group()
         if not old_name:
             return
-        name, ok = self._group_name_dialog(old_name)
+        _, old_leaf = split_group_path(old_name)
+        name, ok = self._group_name_dialog(old_leaf)
         if ok and name.strip():
-            name = name.strip()
-            if name != old_name and name in self.data:
-                QMessageBox.warning(self, '提示', '分组已存在')
+            try:
+                data, order, new_name = rename_group_tree(
+                    self.data, self.group_order, old_name, name.strip()
+                )
+            except ValueError as e:
+                QMessageBox.warning(self, '提示', str(e))
                 return
-            data = self.data.copy()
-            data[name] = data.pop(old_name)
-            order = [name if g == old_name else g for g in self.group_order]
             if self._commit_groups(data, order):
-                self.refresh_group_list(name)
+                self.refresh_group_list(new_name)
 
     def delete_group(self):
         group = self.get_current_group()
         if not group:
             return
+        parent, _ = split_group_path(group)
+        sub_count = sum(1 for g in self.data if g.startswith(f'{group}{GROUP_SEP}')) if parent is None else 0
+        extra = f'及 {sub_count} 个二级分组' if sub_count else ''
         confirm = QMessageBox.question(
-            self, '确认删除', f'确定要删除分组 "{group}" 及其所有话术吗？',
+            self, '确认删除', f'确定要删除分组 "{group}" {extra}及其所有话术吗？',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if confirm == QMessageBox.StandardButton.Yes:
-            data = self.data.copy()
-            del data[group]
-            if self._commit_groups(data, [g for g in self.group_order if g != group]):
+            data, order, _ = delete_group_tree(self.data, self.group_order, group)
+            if self._commit_groups(data, order):
                 self.refresh_group_list()
 
     def _move_group(self, offset):
         group = self.get_current_group()
         if group is None:
             return
-        order = self.group_order.copy()
-        idx = order.index(group)
-        target = idx + offset
-        if 0 <= target < len(order):
-            order[idx], order[target] = order[target], order[idx]
-            if self._commit_groups(self.data, order):
-                self.refresh_group_list(group)
+        order = move_group_block(self.group_order, group, offset)
+        if order != self.group_order and self._commit_groups(self.data, order):
+            self.refresh_group_list(group)
 
     def add_entry(self):
         group = self.get_current_group()
@@ -494,10 +685,29 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def _edit_group_entry(self, group, index):
         original = {} if index is None else self.data[group][index]
         dialog = RichHuashuEditDialog(
-            html_content=original.get('html_content', ''), tags=original.get('tags', []), parent=self
+            html_content=original.get('html_content', ''),
+            tags=original.get('tags', []),
+            parent=self,
+            title=original.get('title', ''),
+            color=original.get('color', ''),
+            pinned=original.get('pinned', False),
+            hotkey=original.get('hotkey', ''),
+            conflict_checker=lambda hk: find_hotkey_conflicts(
+                hk, self.settings, self.data, self.group_order,
+                exclude_group=group, exclude_index=index,
+            ),
         )
         while dialog.exec() == RichHuashuEditDialog.DialogCode.Accepted:
-            entry = {**original, 'html_content': dialog.get_html_content(), 'tags': dialog.get_tags()}
+            entry = {
+                **original,
+                'id': original.get('id') or uuid.uuid4().hex,
+                'html_content': dialog.get_html_content(),
+                'tags': dialog.get_tags(),
+                'title': dialog.get_title() if hasattr(dialog, 'get_title') else original.get('title', ''),
+                'color': dialog.get_color() if hasattr(dialog, 'get_color') else original.get('color', ''),
+                'pinned': dialog.is_pinned() if hasattr(dialog, 'is_pinned') else original.get('pinned', False),
+                'hotkey': dialog.get_hotkey() if hasattr(dialog, 'get_hotkey') else original.get('hotkey', ''),
+            }
             invalidate_entry_pinyin_cache(entry)
             entries = self.data[group].copy()
             target = len(entries) if index is None else index
@@ -506,10 +716,51 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             else:
                 entries[index] = entry
             if self._commit_groups({**self.data, group: entries}):
+                if getattr(self, '_hotkeys_active', False):
+                    self._setup_hotkey()
                 self.refresh_group_list()
                 if not self._select_entry(group, target):
                     self.statusBar().showMessage(f'已保存到「{group}」，当前搜索条件未匹配该话术', 4500)
                 return
+
+    def record_entry_usage(self, group, index):
+        entries = self.data.get(group)
+        if not entries or index < 0 or index >= len(entries):
+            return
+        record_entry_usage(entries[index])
+        if isinstance(self.settings, dict):
+            record_daily_send(self.settings)
+        if not getattr(self, '_data_write_blocked', False):
+            self._save_document(self.data, self.group_order, self.settings)
+        if getattr(self, 'favorite_filter_btn', None) and self.favorite_filter_btn.isChecked():
+            self.refresh_entry_list()
+
+    def open_usage_stats_dialog(self, parent=None):
+        def _clear():
+            clear_usage_stats(self.data, self.settings)
+            if not getattr(self, '_data_write_blocked', False):
+                self._save_document(self.data, self.group_order, self.settings)
+            self.refresh_entry_list()
+
+        dialog = UsageStatsDialog(
+            self.data, self.group_order, self.settings,
+            on_clear=_clear, parent=parent or self,
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
+    def open_ai_reply_dialog(self):
+        target_hwnd = getattr(self.floating_search, 'last_tracked_hwnd', None) if self.floating_search else None
+        target_focus = getattr(self.floating_search, 'last_tracked_focus_hwnd', None) if self.floating_search else None
+        dialog = AIReplyDialog(
+            self.data, self.group_order, self.settings,
+            on_paste_text=self._do_paste_text,
+            target_hwnd=target_hwnd,
+            target_focus_hwnd=target_focus,
+            parent=self,
+        )
+        dialog.exec()
+        dialog.deleteLater()
 
     def delete_selected_entries(self):
         items = self.entry_list.selectedItems()
@@ -599,7 +850,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             hotkey_keys = ('trigger_type', 'trigger_key', 'double_key')
             dock_hotkey_keys = ('dock_hotkey',)
             float_keys = ('dock_enabled', 'dock_position', 'dock_width',
-                          'floating_search_enabled')
+                          'floating_search_enabled', 'dock_filter_mode',
+                          'dock_target_processes')
             if any(old_settings.get(k) != self.settings.get(k) for k in hotkey_keys) or \
                any(old_settings.get(k) != self.settings.get(k) for k in dock_hotkey_keys):
                 self._setup_hotkey()
@@ -610,6 +862,23 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             if any(old_settings.get(k) != self.settings.get(k)
                     for k in ('backup_enabled', 'backup_time', 'backup_keep')):
                 self._apply_backup_schedule()
+            if any(old_settings.get(k) != self.settings.get(k)
+                    for k in ('theme', 'list_font_size')):
+                self._apply_appearance()
+
+    def _apply_appearance(self):
+        app = QApplication.instance()
+        if app is not None:
+            theme_name = self.settings.get('theme', 'light')
+            font_size = self.settings.get('list_font_size')
+            apply_theme(app, theme_name, font_size=font_size)
+        for btn, icon_name in (
+            (getattr(self, 'add_group_btn', None), 'group'),
+            (getattr(self, 'add_entry_btn', None), 'entry'),
+            (getattr(self, 'settings_btn', None), 'settings'),
+        ):
+            if btn is not None:
+                btn.setIcon(toolbar_icon(icon_name))
 
     def _apply_startup(self):
         enabled = self.settings.get('startup_enabled', False)

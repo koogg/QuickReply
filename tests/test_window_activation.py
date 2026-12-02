@@ -4,11 +4,13 @@ from services.window_activation import (
     KEYEVENTF_KEYUP,
     SW_RESTORE,
     VK_CONTROL,
+    VK_RETURN,
     VK_V,
     _INPUT,
     activate_window,
     get_focused_window,
     send_ctrl_v,
+    send_enter,
     target_focus_restored,
 )
 
@@ -155,3 +157,13 @@ def test_send_ctrl_v_uses_one_complete_send_input_batch():
     ]
     assert user32.input_size == (40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
     assert ctypes.sizeof(_INPUT) == user32.input_size
+
+
+def test_send_enter_uses_one_send_input_batch():
+    user32 = FakeUser32()
+
+    assert send_enter(user32) is True
+    assert user32.sent_inputs == [
+        (VK_RETURN, 0),
+        (VK_RETURN, KEYEVENTF_KEYUP),
+    ]

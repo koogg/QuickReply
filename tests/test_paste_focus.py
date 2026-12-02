@@ -74,3 +74,28 @@ def test_paste_without_target_does_not_start_queue(monkeypatch):
     )
 
     controller._do_paste_text('<p>测试文本</p>')
+
+
+def test_build_paste_operations_splits_segments_and_appends_auto_enter():
+    controller = paste_controller.PasteControllerMixin()
+    ops = controller._build_paste_operations(
+        '<p>第一句[分段]第二句</p>', auto_enter=True
+    )
+
+    assert [op[0] for op in ops] == ['html', 'enter', 'html', 'enter']
+    assert ops[0][2] == '第一句'
+    assert ops[2][2] == '第二句'
+
+
+def test_clipboard_snapshot_and_restore(qapp):
+    if qapp.platformName() != 'offscreen':
+        pytest.skip('仅在独立 Qt 剪贴板中执行剪贴板恢复验证')
+    from PyQt6.QtWidgets import QApplication
+
+    clipboard = QApplication.clipboard()
+    clipboard.setText('原始订单号12345')
+    snapshot = paste_controller.PasteControllerMixin._snapshot_clipboard()
+    clipboard.setText('被话术覆盖的文本')
+    assert clipboard.text() == '被话术覆盖的文本'
+    paste_controller.PasteControllerMixin._restore_clipboard(snapshot)
+    assert clipboard.text() == '原始订单号12345'

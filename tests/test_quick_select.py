@@ -114,3 +114,24 @@ def test_keyboard_navigation_composition_and_escape(qapp):
     qapp.processEvents()
     assert not popup.isVisible()
     assert len(parent.paste_calls) == 1
+
+
+def test_quick_select_numeric_shortcut_sends_entry(qapp):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+
+    parent = FakeParent()
+    parent.data = {'默认组': [{'html_content': f'<p>第{i}条</p>', 'tags': []} for i in range(1, 5)]}
+    popup = QuickSelectPopup(parent)
+    popup.target_hwnd = 30
+    popup.target_focus_hwnd = 31
+    popup.show()
+
+    QTest.keyClick(popup.search_edit, Qt.Key.Key_2, Qt.KeyboardModifier.AltModifier)
+    qapp.processEvents()
+    assert [call[0] for call in parent.paste_calls] == ['<p>第2条</p>']
+
+    popup.show()
+    QTest.keyClick(popup.entry_list, Qt.Key.Key_4)
+    qapp.processEvents()
+    assert [call[0] for call in parent.paste_calls] == ['<p>第2条</p>', '<p>第4条</p>']

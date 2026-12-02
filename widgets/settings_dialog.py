@@ -2,7 +2,8 @@ from PyQt6.QtCore import QTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox, QFormLayout,
-    QPushButton, QTimeEdit
+    QPushButton, QTimeEdit, QLineEdit, QMessageBox, QScrollArea, QFrame,
+    QPlainTextEdit
 )
 from widgets.app_ui import toolbar_icon
 from config import (
@@ -10,6 +11,8 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
+from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT
+from services.process_matcher import normalize_process_list
 from widgets.hotkey_edit import HotkeyLineEdit
 
 
@@ -68,12 +71,22 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowIcon(toolbar_icon('settings'))
         self.setWindowTitle('设置')
-        self.setMinimumWidth(400)
+        self.setMinimumSize(440, 520)
+        self.resize(460, 620)
         self.settings = settings.copy() if settings else {}
         self.parent_app = parent_app
 
-        layout = QVBoxLayout(self)
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setSpacing(8)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        container = QWidget(scroll)
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(10)
+        scroll.setWidget(container)
+        outer_layout.addWidget(scroll, 1)
 
         # ---- 触发方式 -----------------------------------------------------
         box, inner = _section('触发方式')
@@ -147,6 +160,32 @@ class SettingsDialog(QDialog):
         self.dock_key_edit.setPlaceholderText('可选')
         dock_key_layout.addWidget(self.dock_key_edit)
         inner.addLayout(dock_key_layout)
+
+        filter_row = QHBoxLayout()
+        filter_row.addWidget(QLabel('吸附目标:'))
+        self.dock_filter_combo = QComboBox()
+        self.dock_filter_combo.addItem('全部应用', 'all')
+        self.dock_filter_combo.addItem('仅以下应用（白名单）', 'whitelist')
+        self.dock_filter_combo.addItem('排除以下应用（黑名单）', 'blacklist')
+        filter_idx = self.dock_filter_combo.findData(self.settings.get('dock_filter_mode', 'all'))
+        self.dock_filter_combo.setCurrentIndex(max(0, filter_idx))
+        self.dock_filter_combo.currentIndexChanged.connect(self._on_dock_filter_changed)
+        filter_row.addWidget(self.dock_filter_combo, 1)
+        inner.addLayout(filter_row)
+
+        self.dock_processes_widget = QWidget()
+        proc_layout = QHBoxLayout(self.dock_processes_widget)
+        proc_layout.setContentsMargins(0, 0, 0, 0)
+        proc_layout.addWidget(QLabel('进程名:'))
+        self.dock_processes_edit = QLineEdit()
+        self.dock_processes_edit.setPlaceholderText('例如 WeChat.exe, WXWork.exe, chrome.exe')
+        self.dock_processes_edit.setText(', '.join(self.settings.get('dock_target_processes', [])))
+        proc_layout.addWidget(self.dock_processes_edit, 1)
+        preset_btn = QPushButton('常用预设')
+        preset_btn.setToolTip('填入常见聊天与浏览器进程名')
+        preset_btn.clicked.connect(self._fill_preset_processes)
+        proc_layout.addWidget(preset_btn)
+        inner.addWidget(self.dock_processes_widget)
         layout.addWidget(box)
 
         # ---- 通用 -----------------------------------------------------
@@ -158,27 +197,148 @@ class SettingsDialog(QDialog):
         self.startup_check = QCheckBox('开机自动启动')
         self.startup_check.setChecked(self.settings.get('startup_enabled', False))
         inner.addWidget(self.startup_check)
+
+        send_mode_row = QHBoxLayout()
+        send_mode_row.addWidget(QLabel('发送方式:'))
+        self.send_mode_combo = QComboBox()
+        self.send_mode_combo.addItem('仅粘贴到输入框（手动按回车发送）', 'paste_only')
+        self.send_mode_combo.addItem('粘贴后自动按回车发送（一键直发）', 'paste_and_enter')
+        sm_idx = self.send_mode_combo.findData(self.settings.get('send_mode', 'paste_only'))
+        self.send_mode_combo.setCurrentIndex(max(0, sm_idx))
+        send_mode_row.addWidget(self.send_mode_combo, 1)
+        inner.addLayout(send_mode_row)
+
+        self.restore_clipboard_check = QCheckBox('发送后恢复原剪贴板内容')
+        self.restore_clipboard_check.setChecked(
+            self.settings.get('restore_clipboard_after_paste', False)
+        )
+        inner.addWidget(self.restore_clipboard_check)
+
+        appearance_row = QHBoxLayout()
+        appearance_row.addWidget(QLabel('界面主题:'))
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem('浅色主题', 'light')
+        self.theme_combo.addItem('深色主题', 'dark')
+        theme_idx = self.theme_combo.findData(self.settings.get('theme', 'light'))
+        self.theme_combo.setCurrentIndex(max(0, theme_idx))
+        appearance_row.addWidget(self.theme_combo)
+        appearance_row.addSpacing(10)
+        appearance_row.addWidget(QLabel('列表字号:'))
+        self.font_size_spin = QSpinBox()
+        self.font_size_spin.setRange(9, 16)
+        self.font_size_spin.setValue(int(self.settings.get('list_font_size', 9) or 9))
+        self.font_size_spin.setSuffix(' pt')
+        appearance_row.addWidget(self.font_size_spin)
+        appearance_row.addStretch()
+        inner.addLayout(appearance_row)
         layout.addWidget(box)
+
+        # ---- AI 辅助（自带模型） -----------------------------------------
+        ai_box, ai_inner = _section('AI 辅助回复（自带模型，可选）')
+        self.ai_enabled_check = QCheckBox('启用 AI 辅助回复（本地先召回话术 + 自带 OpenAI 兼容模型）')
+        self.ai_enabled_check.setChecked(self.settings.get('ai_enabled', False))
+        self.ai_enabled_check.toggled.connect(self._on_ai_enabled_changed)
+        ai_inner.addWidget(self.ai_enabled_check)
+
+        self.ai_fields_widget = QWidget()
+        ai_form = QFormLayout(self.ai_fields_widget)
+        ai_form.setContentsMargins(0, 0, 0, 0)
+        ai_form.setSpacing(5)
+        self.ai_base_url_edit = QLineEdit()
+        self.ai_base_url_edit.setPlaceholderText('例如 https://api.deepseek.com/v1')
+        self.ai_base_url_edit.setText(self.settings.get('ai_base_url', ''))
+        ai_form.addRow('Base URL:', self.ai_base_url_edit)
+
+        self.ai_model_edit = QLineEdit()
+        self.ai_model_edit.setPlaceholderText('例如 deepseek-chat / qwen-plus / glm-4')
+        self.ai_model_edit.setText(self.settings.get('ai_model', ''))
+        ai_form.addRow('模型名称:', self.ai_model_edit)
+
+        self.ai_key_edit = QLineEdit()
+        self.ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_key_edit.setPlaceholderText('仅保存在本地 Date.json，导出数据时默认剔除')
+        self.ai_key_edit.setText(self.settings.get('ai_api_key', ''))
+        ai_form.addRow('API Key:', self.ai_key_edit)
+
+        self.ai_top_k_spin = QSpinBox()
+        self.ai_top_k_spin.setRange(1, 15)
+        self.ai_top_k_spin.setValue(int(self.settings.get('ai_top_k', 5) or 5))
+        self.ai_top_k_spin.setSuffix(' 条')
+        ai_form.addRow('本地召回条数:', self.ai_top_k_spin)
+
+        self.ai_template_combo = QComboBox()
+        for name, tpl in AI_PROMPT_TEMPLATES:
+            self.ai_template_combo.addItem(name, tpl)
+        self.ai_template_combo.addItem('自定义提示词', '__custom__')
+        current_prompt = (self.settings.get('ai_system_prompt') or '').strip() or DEFAULT_SYSTEM_PROMPT
+        tpl_idx = self.ai_template_combo.findData(current_prompt)
+        if tpl_idx >= 0:
+            self.ai_template_combo.setCurrentIndex(tpl_idx)
+        else:
+            self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
+        self.ai_template_combo.currentIndexChanged.connect(self._on_ai_template_changed)
+        ai_form.addRow('提示词模板:', self.ai_template_combo)
+
+        self.ai_prompt_edit = QPlainTextEdit()
+        self.ai_prompt_edit.setMaximumHeight(78)
+        self.ai_prompt_edit.setPlaceholderText('定义 AI 客服的角色、语气、字数与边界要求')
+        self.ai_prompt_edit.setPlainText(current_prompt)
+        self.ai_prompt_edit.textChanged.connect(self._on_ai_prompt_edited)
+        ai_form.addRow('默认提示词:', self.ai_prompt_edit)
+
+        ai_inner.addWidget(self.ai_fields_widget)
+        layout.addWidget(ai_box)
 
         # ---- 定时备份 -----------------------------------------------------
         self.backup_section = BackupSection(self.settings)
         layout.addWidget(self.backup_section)
 
+        manage_row = QHBoxLayout()
         manage = QPushButton('打开数据管理…')
         manage.clicked.connect(self._open_data_management)
-        layout.addWidget(manage)
+        manage_row.addWidget(manage)
+        stats_btn = QPushButton('本机使用统计…')
+        stats_btn.clicked.connect(self._open_usage_stats)
+        manage_row.addWidget(stats_btn)
+        layout.addLayout(manage_row)
 
         layout.addStretch()
 
         button_box = QDialogButtonBox()
         button_box.addButton('确定', QDialogButtonBox.ButtonRole.AcceptRole)
         button_box.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
-        button_box.accepted.connect(self.accept)
+        button_box.accepted.connect(self._on_accept)
         button_box.rejected.connect(self.reject)
-        layout.addWidget(button_box)
+        outer_layout.addWidget(button_box)
 
         self._on_trigger_type_changed(self.trigger_combo.currentText())
         self._on_dock_pos_changed(self.dock_pos_combo.currentText())
+        self._on_dock_filter_changed()
+        self._on_ai_enabled_changed(self.ai_enabled_check.isChecked())
+
+    def _on_ai_enabled_changed(self, enabled):
+        self.ai_fields_widget.setVisible(bool(enabled))
+
+    def _on_ai_template_changed(self):
+        data = self.ai_template_combo.currentData()
+        if data and data != '__custom__':
+            self.ai_prompt_edit.blockSignals(True)
+            self.ai_prompt_edit.setPlainText(data)
+            self.ai_prompt_edit.blockSignals(False)
+
+    def _on_ai_prompt_edited(self):
+        text = self.ai_prompt_edit.toPlainText().strip()
+        idx = self.ai_template_combo.findData(text)
+        self.ai_template_combo.blockSignals(True)
+        if idx >= 0:
+            self.ai_template_combo.setCurrentIndex(idx)
+        else:
+            self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
+        self.ai_template_combo.blockSignals(False)
+
+    def _open_usage_stats(self):
+        if self.parent_app is not None and hasattr(self.parent_app, 'open_usage_stats_dialog'):
+            self.parent_app.open_usage_stats_dialog(self)
 
     def _open_data_management(self):
         if self.parent_app is None:
@@ -187,11 +347,15 @@ class SettingsDialog(QDialog):
         dialog.setWindowIcon(toolbar_icon('data'))
         dialog.setWindowTitle('数据管理')
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('JSON 导出仅包含话术和设置，迁移附件时还需复制 media_files 文件夹。'))
+        layout.addWidget(QLabel('JSON 导出仅包含话术和设置；需要连同图片和附件迁移请使用 ZIP 完整备份包。'))
         for title, callback in (
             ('导出话术 JSON…', self.parent_app.export_data),
             ('导入话术 JSON…', self.parent_app.import_data),
+            ('导出完整 ZIP 备份包（含附件）…', self.parent_app.export_zip_data),
+            ('导入完整 ZIP 备份包（含附件）…', self.parent_app.import_zip_data),
+            ('从历史备份恢复…', lambda: self.parent_app.open_backup_restore_dialog(dialog)),
             ('清理未引用附件…', self.parent_app._clean_unused_files),
+            ('管理媒体回收区…', lambda: self.parent_app.open_trash_dialog(dialog)),
         ):
             button = QPushButton(title)
             button.clicked.connect(callback)
@@ -204,10 +368,51 @@ class SettingsDialog(QDialog):
 
     # ---- 视图联动 -----------------------------------------------------
 
+    def _on_accept(self):
+        new_settings = self.get_settings()
+        trigger_hk = (
+            new_settings['trigger_key'].strip().lower()
+            if new_settings.get('trigger_type') == 'keyboard' else ''
+        )
+        dock_hk = new_settings.get('dock_hotkey', '').strip().lower()
+        if trigger_hk and dock_hk and trigger_hk == dock_hk:
+            QMessageBox.warning(self, '热键冲突', '全局呼出热键与吸附快捷键不能相同。')
+            return
+        if self.parent_app is not None:
+            from services.hotkey_registry import collect_entry_hotkeys
+            entry_map = collect_entry_hotkeys(
+                getattr(self.parent_app, 'data', {}),
+                getattr(self.parent_app, 'group_order', []),
+            )
+            for label, hk in (('全局呼出热键', trigger_hk), ('吸附快捷键', dock_hk)):
+                if hk and hk in entry_map:
+                    QMessageBox.warning(
+                        self, '热键冲突',
+                        f'{label}「{hk}」已被话术使用，请更换其它热键组合。',
+                    )
+                    return
+        self.accept()
+
     def _on_dock_pos_changed(self, pos):
         show_width = (pos == '右侧')
         self.dock_width_label.setVisible(show_width)
         self.dock_width_spin.setVisible(show_width)
+
+    def _on_dock_filter_changed(self):
+        mode = self.dock_filter_combo.currentData()
+        self.dock_processes_widget.setVisible(mode != 'all')
+
+    def _fill_preset_processes(self):
+        presets = [
+            'WeChat.exe', 'WXWork.exe', 'QQ.exe', 'AliWorkbench.exe',
+            'DingTalk.exe', 'chrome.exe', 'msedge.exe',
+        ]
+        existing = normalize_process_list(self.dock_processes_edit.text())
+        merged = existing[:]
+        for name in presets:
+            if name.lower() not in merged:
+                merged.append(name)
+        self.dock_processes_edit.setText(', '.join(merged))
 
     def _on_trigger_type_changed(self, trigger_type):
         self.key_widget.setVisible(trigger_type == '自定义热键')
@@ -228,6 +433,18 @@ class SettingsDialog(QDialog):
             'dock_position': self.dock_pos_combo.currentText(),
             'dock_width': self.dock_width_spin.value(),
             'dock_enabled': self.dock_enabled_check.isChecked(),
+            'dock_filter_mode': self.dock_filter_combo.currentData() or 'all',
+            'dock_target_processes': normalize_process_list(self.dock_processes_edit.text()),
+            'send_mode': self.send_mode_combo.currentData() or 'paste_only',
+            'restore_clipboard_after_paste': self.restore_clipboard_check.isChecked(),
+            'theme': self.theme_combo.currentData() or 'light',
+            'list_font_size': self.font_size_spin.value(),
+            'ai_enabled': self.ai_enabled_check.isChecked(),
+            'ai_base_url': self.ai_base_url_edit.text().strip(),
+            'ai_model': self.ai_model_edit.text().strip(),
+            'ai_api_key': self.ai_key_edit.text().strip(),
+            'ai_top_k': self.ai_top_k_spin.value(),
+            'ai_system_prompt': self.ai_prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
         }
         result.update(self.backup_section.values())
         return result

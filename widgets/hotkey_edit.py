@@ -6,6 +6,7 @@ class HotkeyLineEdit(QLineEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setPlaceholderText('点击此处，然后按下热键组合')
+        self.setClearButtonEnabled(True)
 
     def keyPressEvent(self, event):
         key = event.key()
