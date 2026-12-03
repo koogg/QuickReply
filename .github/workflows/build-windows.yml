@@ -1,6 +1,10 @@
 name: Build QuickReply for Windows
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - config.py
   workflow_dispatch:
   release:
     types: [published]
