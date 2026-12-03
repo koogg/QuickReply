@@ -5,7 +5,13 @@ on:
     branches: [main]
     paths:
       - config.py
+      - .github/workflows/build-windows.yml
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the Windows ZIP to Releases (main only)
+        type: boolean
+        default: false
   release:
     types: [published]
 
@@ -18,6 +24,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       archive: ${{ steps.package.outputs.archive }}
+      version: ${{ steps.version.outputs.value }}
     defaults:
       run:
         shell: pwsh
@@ -82,11 +89,17 @@ jobs:
           archive: false
           if-no-files-found: error
 
-  attach-release:
-    if: github.event_name == 'release'
+  publish-release:
+    if: >-
+      github.event_name == 'release' ||
+      (github.ref == 'refs/heads/main' &&
+       (github.event_name == 'push' || inputs.publish_release))
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    concurrency:
+      group: quickreply-release-v${{ needs.build.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -96,14 +109,59 @@ jobs:
           path: release-files
           skip-decompress: true
 
-      - name: Attach ZIP to the published Release
+      - name: Publish Release with Windows ZIP
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE: ${{ needs.build.outputs.archive }}
+          TAG: v${{ needs.build.outputs.version }}
         run: |
           asset="release-files/$ARCHIVE"
           if [[ ! -f "$asset" || ! -s "$asset" ]]; then
             printf 'Expected a non-empty ZIP at %s\n' "$asset" >&2
             exit 1
           fi
-          gh release upload "$GITHUB_REF_NAME" "$asset" --repo "$GITHUB_REPOSITORY"
+          marker='<!-- quickreply-actions-release -->'
+          release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "
+            .[] | select(.tag_name == \"$TAG\") |
+            [.draft, .target_commitish,
+             any(.assets[]; .name == \"$ARCHIVE\" and .state == \"uploaded\" and .size > 0),
+             ((.body // \"\") | contains(\"$marker\"))] | @tsv")
+          if [[ "$release" == *$'\n'* ]]; then
+            printf 'Multiple releases found for %s\n' "$TAG" >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r draft target has_asset automated <<< "$release"
+
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            if [[ "$has_asset" != true ]]; then
+              gh release upload "$TAG" "$asset" --repo "$GITHUB_REPOSITORY"
+            fi
+            exit 0
+          fi
+          if [[ "$draft" == false ]]; then
+            printf 'Release %s is already published.\n' "$TAG"
+            exit 0
+          fi
+          if [[ "$draft" == true && "$automated" != true ]]; then
+            printf 'Release %s is a manually created draft.\n' "$TAG" >&2
+            exit 1
+          fi
+
+          tag_ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq \
+            ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          if [[ -n "$tag_ref" ]]; then
+            target=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)
+          fi
+          if [[ -n "$target" && "$target" != "$GITHUB_SHA" ]]; then
+            printf 'Version %s already points to a different commit (%s).\n' "$TAG" "$target" >&2
+            exit 1
+          fi
+
+          if [[ -z "$release" ]]; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" \
+              --notes "$marker" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
+          if [[ "$has_asset" != true ]]; then
+            gh release upload "$TAG" "$asset" --clobber --repo "$GITHUB_REPOSITORY"
+          fi
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

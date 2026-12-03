@@ -89,11 +89,9 @@ python build.py
 
 ### GitHub Actions 在线打包
 
-1. 将 `.github/workflows/build-windows.yml` 提交到仓库默认分支。
-2. 在 GitHub 打开 **Actions → Build QuickReply for Windows → Run workflow**，选择要构建的分支。
-3. 构建成功后，在该次运行的 **Artifacts** 下载 `QuickReply-v1.1.0-windows-x64.zip`。实际版本取自该次运行所检出的 `config.py`。解压整个 `QuickReply` 目录后运行其中的 `QuickReply.exe`。
+更新 `config.py` 中的 `APP_VERSION` 并推送到 `main`。测试和打包成功后，工作流会为构建提交创建 `v<APP_VERSION>`，把 `QuickReply-v<APP_VERSION>-windows-x64.zip` 上传到 Release 草稿后再发布。工作流文件推送到 `main` 时也会按当前版本运行。已发布的版本保留原有附件。
 
-发布正式版本时，用与 `APP_VERSION` 一致的标签发布 Release，例如 `v1.1.0`。工作流会构建该标签对应的代码，并把 ZIP 附到 Release 的 **Assets**。若仓库启用了不可变 Release，可先运行工作流下载 ZIP，再将文件随 Release 草稿一起发布。
+临时构建可在 **Actions → Build QuickReply for Windows → Run workflow** 中选择分支，成功后从 **Artifacts** 下载 ZIP。在 `main` 手动运行时，可勾选 **Publish the Windows ZIP to Releases (main only)** 来发布当前版本。解压整个 `QuickReply` 目录后运行其中的 `QuickReply.exe`。
 
 ---
 
