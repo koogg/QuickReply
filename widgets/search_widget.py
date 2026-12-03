@@ -1,8 +1,8 @@
 import os
 from itertools import islice
 
-from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent, QRect, QSize
+from PyQt6.QtGui import QColor, QMouseEvent, QPainter
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
     QListWidget, QApplication, QComboBox, QPushButton, QLabel
@@ -10,16 +10,18 @@ from PyQt6.QtWidgets import (
 
 from widgets.app_ui import toolbar_icon
 from config import (
-    MENU_PREVIEW_LENGTH, SETTINGS_DOCK_SAVE_DELAY_MS,
+    MENU_PREVIEW_LENGTH, SETTINGS_DOCK_HEIGHT_DEFAULT, SETTINGS_DOCK_HEIGHT_MIN,
+    SETTINGS_DOCK_HEIGHT_MAX, SETTINGS_DOCK_POSITION_DEFAULT,
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
 from utils import get_entry_preview, iter_matching_entries, make_entry_label, split_search_terms
 from widgets.entry_delegate import EntryDelegate, make_entry_list_item
-from widgets.theme import SEARCH_HINT
+from widgets.entry_actions import ShortcutBar
+from widgets.theme import SEARCH_HINT, current_theme_colors
 from services.group_tree import format_group_display
 from services.process_matcher import get_window_process_name, matches_process_filter
-from services.window_filters import is_shell_surface_window
+from services.window_filters import is_shell_surface_window, is_visible_window
 from services.window_activation import get_focused_window
 
 try:
@@ -40,6 +42,8 @@ except ImportError:
 
 
 class FloatingSearchWidget(QWidget):
+    RESIZE_MARGIN = 7
+
     def __init__(self, parent_app=None):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
@@ -48,8 +52,6 @@ class FloatingSearchWidget(QWidget):
         self.last_tracked_hwnd = None
         self.last_tracked_focus_hwnd = None
         self._orientation = None
-        self._last_x = -1
-        self._last_y = -1
         self._standby_hidden = False
         self.init_ui()
 
@@ -60,12 +62,6 @@ class FloatingSearchWidget(QWidget):
         self.search_timer.setSingleShot(True)
         self.search_timer.timeout.connect(self._do_search)
         self.pending_search_text = ''
-
-        self._dock_save_timer = QTimer(self)
-        self._dock_save_timer.setSingleShot(True)
-        self._dock_save_timer.setInterval(SETTINGS_DOCK_SAVE_DELAY_MS)
-        self._dock_save_timer.timeout.connect(self._flush_dock_width)
-        self._dirty_dock_width = None
 
     def init_ui(self):
 
@@ -96,6 +92,8 @@ class FloatingSearchWidget(QWidget):
         self.search_edit.returnPressed.connect(self.on_enter_pressed)
         self.search_edit.textChanged.connect(self.on_search_text_changed)
         self.main_layout.addWidget(self.search_edit)
+        self.shortcut_bar = ShortcutBar(self._send_position, self)
+        self.main_layout.addWidget(self.shortcut_bar)
 
         self.scope_label = QLabel(self)
         self.scope_label.setObjectName('helperText')
@@ -114,32 +112,23 @@ class FloatingSearchWidget(QWidget):
         self.result_list.hide()
 
         self.results_menu = None
-        self._resizing = False
-        self._resize_start_x = 0
-        self._resize_start_w = 0
+        self._resize_origin = None
+        self.setMouseTracking(True)
 
     def set_orientation(self, orientation):
         if self._orientation == orientation:
             if orientation == '右侧':
-                self._enforce_right_width()
+                self._apply_right_size()
             return
         self._orientation = orientation
-        self._last_x = -1
-        self._last_y = -1
         self._rebuild_layout()
 
     def _rebuild_layout(self):
         is_right = self._orientation == '右侧'
         if is_right:
-            dock_width = (
-                self.parent_app.settings.get('dock_width', SETTINGS_DOCK_WIDTH_DEFAULT)
-                if self.parent_app else SETTINGS_DOCK_WIDTH_DEFAULT
-            )
-            self.setMinimumWidth(dock_width)
-            self.setMaximumWidth(dock_width)
-            self.resize(dock_width, max(200, self.height()))
-            self.setMinimumHeight(200)
-            self.setMaximumHeight(800)
+            edge = self.RESIZE_MARGIN
+            self.main_layout.setContentsMargins(edge, 0, edge, edge)
+            self._apply_right_size()
             self.search_edit.setFixedHeight(30)
             self.right_header_widget.show()
             if self.main_layout.indexOf(self.result_list) == -1:
@@ -151,12 +140,11 @@ class FloatingSearchWidget(QWidget):
                 self.results_menu = None
         else:
             self.right_header_widget.hide()
+            self.shortcut_bar.hide()
             self.scope_label.hide()
             self.empty_label.hide()
-            self.setMinimumSize(200, 30)
-            self.setMaximumSize(5000, 30)
-            self.resize(self.width(), 30)
-            self.setFixedHeight(30)
+            self.main_layout.setContentsMargins(0, 0, 0, 0)
+            self.setFixedSize(max(200, self.width()), 30)
             self.search_edit.setFixedHeight(30)
             if self.main_layout.indexOf(self.result_list) != -1:
                 self.main_layout.removeWidget(self.result_list)
@@ -180,26 +168,39 @@ class FloatingSearchWidget(QWidget):
         self.group_combo.setCurrentIndex(max(0, idx))
         self.group_combo.blockSignals(False)
         if self._orientation == '右侧':
+            if self.parent_app:
+                self.shortcut_bar.refresh(self.parent_app.data, self.parent_app.group_order)
             self._refresh_result_list()
 
     def _on_group_filter_changed(self):
         if self._orientation == '右侧':
             self._refresh_result_list()
 
-    def _enforce_right_width(self):
-        target = (
-            self.parent_app.settings.get('dock_width', SETTINGS_DOCK_WIDTH_DEFAULT)
-            if self.parent_app else SETTINGS_DOCK_WIDTH_DEFAULT
-        )
-        if self.width() != target:
-            self.setMinimumWidth(target)
-            self.setMaximumWidth(target)
-            self.resize(target, self.height())
+    def _apply_right_size(self, *, target_height=None, screen_area=None):
+        settings = self.parent_app.settings if self.parent_app else {}
+        width = settings.get('dock_width', SETTINGS_DOCK_WIDTH_DEFAULT)
+        height = settings.get('dock_height')
+        if type(width) is not int:
+            width = SETTINGS_DOCK_WIDTH_DEFAULT
+        if type(height) is not int or height <= 0:
+            height = target_height if target_height is not None else SETTINGS_DOCK_HEIGHT_DEFAULT
+        width = min(SETTINGS_DOCK_WIDTH_MAX, max(SETTINGS_DOCK_WIDTH_MIN, width))
+        height = min(SETTINGS_DOCK_HEIGHT_MAX, max(SETTINGS_DOCK_HEIGHT_MIN, height))
+        if screen_area is None and self.screen():
+            screen_area = self.screen().availableGeometry()
+        if screen_area is not None:
+            width = min(width, screen_area.width())
+            height = min(height, screen_area.height())
+        size = QSize(width, height)
+        if size != self.size() or size != self.minimumSize() or size != self.maximumSize():
+            self.setFixedSize(size)
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._standby_hidden = False
-        pos = self.parent_app.settings.get('dock_position', '底部') if self.parent_app else '底部'
+        if self._standby_hidden:
+            return
+        settings = self.parent_app.settings if self.parent_app else {}
+        pos = settings.get('dock_position', SETTINGS_DOCK_POSITION_DEFAULT)
         self.set_orientation(pos)
         if self._orientation == '右侧':
             self.refresh_groups()
@@ -211,7 +212,6 @@ class FloatingSearchWidget(QWidget):
         self._standby_hidden = False
         self.position_timer.stop()
         self.search_timer.stop()
-        self._flush_dock_width()
         if self.results_menu:
             self.results_menu.close()
             self.results_menu.deleteLater()
@@ -229,44 +229,44 @@ class FloatingSearchWidget(QWidget):
             self.result_list.clear()
             self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
         self.search_timer.stop()
-        self._flush_dock_width()
         if self.results_menu:
             self.results_menu.close()
             self.results_menu.deleteLater()
             self.results_menu = None
-        self._last_x = self._last_y = None
-        self._resizing = False
+        self._resize_origin = None
         self.unsetCursor()
 
     def update_position(self):
         if not HAS_WIN32 or not win32gui:
             return
         try:
+            tracked = self.last_tracked_hwnd
+            if tracked and not is_visible_window(tracked, win32gui):
+                self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
+                self._hide_until_target()
+            if self._resize_origin:
+                return
             hwnd = win32gui.GetForegroundWindow()
-            if not hwnd or not win32gui.IsWindow(hwnd) or win32gui.IsIconic(hwnd):
-                return
-            if is_shell_surface_window(hwnd, win32gui):
-                return
-            if win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid():
+            if (not is_visible_window(hwnd, win32gui)
+                    or is_shell_surface_window(hwnd, win32gui)
+                    or win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid()):
+                if self._standby_hidden:
+                    self._hide_until_target()
                 return
 
             settings = getattr(self.parent_app, 'settings', {}) if self.parent_app else {}
             filter_mode = settings.get('dock_filter_mode', 'all')
-            if filter_mode != 'all' and not self.pin_btn.isChecked():
+            if filter_mode != 'all':
                 proc_name = get_window_process_name(hwnd)
                 if not matches_process_filter(proc_name, filter_mode, settings.get('dock_target_processes', [])):
-                    if self.isVisible():
-                        self._standby_hidden = True
-                        self.hide()
+                    self._hide_until_target()
                     return
-            if self._standby_hidden:
-                self._standby_hidden = False
-                self.show()
 
             self.last_tracked_hwnd = hwnd
-            self.last_tracked_focus_hwnd = get_focused_window(
-                hwnd, win32gui, windll.user32
-            )
+            self.last_tracked_focus_hwnd = get_focused_window(hwnd, win32gui, windll.user32)
+            if self._standby_hidden:
+                self.show()
+                self._standby_hidden = False
             if self._orientation == '右侧' and self.pin_btn.isChecked():
                 return
 
@@ -301,12 +301,8 @@ class FloatingSearchWidget(QWidget):
             sg = screen.availableGeometry()
 
             if self._orientation == '右侧':
-                self._enforce_right_width()
-                w_size = self.width() or self.sizeHint().width()
-                max_h = max(200, int(win_height - 20))
-                max_h = min(max_h, sg.height() - 8)
-                self.setMaximumHeight(max_h)
-                h_size = self.height() or self.sizeHint().height()
+                self._apply_right_size(target_height=win_height - 20, screen_area=sg)
+                w_size, h_size = self.width(), self.height()
                 x = int(win_right) + 2
                 y = int(win_top) + 5
             elif win_width > 100:
@@ -319,18 +315,9 @@ class FloatingSearchWidget(QWidget):
                 return
 
             # 把 widget 约束在该屏的可用工作区（避开任务栏等）。
-            if x + w_size > sg.right():
-                x = sg.right() - w_size
-            if x < sg.left():
-                x = sg.left()
-            if y + h_size > sg.bottom():
-                y = sg.bottom() - h_size
-            if y < sg.top():
-                y = sg.top()
-
-            if x != self._last_x or y != self._last_y:
-                self._last_x = x
-                self._last_y = y
+            x = max(sg.left(), min(x, sg.right() + 1 - w_size))
+            y = max(sg.top(), min(y, sg.bottom() + 1 - h_size))
+            if self.pos() != QPoint(x, y):
                 self.move(x, y)
         except Exception as e:
             # 多显示器坐标系敏感，吞异常会导致问题难定位，至少打个日志
@@ -339,6 +326,11 @@ class FloatingSearchWidget(QWidget):
                 logger.error('update_position 失败: %s', e)
             except Exception:
                 pass
+
+    def _hide_until_target(self):
+        if self.isVisible():
+            self._standby_hidden = True
+            self.hide()
 
     def on_search_text_changed(self, text):
         self.pending_search_text = text.strip().lower()
@@ -363,7 +355,7 @@ class FloatingSearchWidget(QWidget):
             self._show_menu_results()
 
     def _collect_results(self, limit=None, *, group_filter=None):
-        if limit is not None and limit <= 0:
+        if self.parent_app is None or (limit is not None and limit <= 0):
             return []
         favorites_only = group_filter == '__favorites__'
         if group_filter and not favorites_only and not self.pending_search_text:
@@ -385,7 +377,7 @@ class FloatingSearchWidget(QWidget):
         for row, match in enumerate(results):
             self.result_list.addItem(make_entry_list_item(
                 match, terms, MENU_PREVIEW_LENGTH,
-                group_role=Qt.ItemDataRole.UserRole + 1, show_group=show_group, row=row,
+                group_role=Qt.ItemDataRole.UserRole + 1, show_group=show_group, row=row, tag_badges=True,
             ))
         self.result_list.blockSignals(False)
         self.scope_label.setText('常用话术搜索' if group_filter == '__favorites__' else '全部分组搜索')
@@ -477,8 +469,9 @@ class FloatingSearchWidget(QWidget):
             self.search_edit.setFocus()
 
     def _send_item(self, item):
-        idx = item.data(Qt.ItemDataRole.UserRole)
-        group = item.data(Qt.ItemDataRole.UserRole + 1)
+        self._send_position(item.data(Qt.ItemDataRole.UserRole + 1), item.data(Qt.ItemDataRole.UserRole))
+
+    def _send_position(self, group, idx):
         entries = self.parent_app.data.get(group, [])
         if 0 <= idx < len(entries):
             html = entries[idx].get('html_content', '')
@@ -503,45 +496,88 @@ class FloatingSearchWidget(QWidget):
             if actions:
                 actions[0].trigger()
 
+    def _resize_edges(self, point):
+        if self._orientation != '右侧':
+            return 0, False
+        horizontal = -1 if point.x() < self.RESIZE_MARGIN else 0
+        if point.x() >= self.width() - self.RESIZE_MARGIN:
+            horizontal = 1
+        return horizontal, point.y() >= self.height() - self.RESIZE_MARGIN
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._orientation == '右侧':
+            painter = QPainter(self)
+            painter.setPen(QColor(current_theme_colors()['MUTED']))
+            x = self.width() - 2
+            y = self.height() - 2
+            for length in (3, 6):
+                painter.drawLine(1, y - length, 1 + length, y)
+                painter.drawLine(x - length, y, x, y - length)
+            painter.end()
+
     def mousePressEvent(self, event: QMouseEvent):
-        if self._orientation == '右侧' and event.position().x() < 6:
-            self._resizing = True
-            self._resize_start_x = event.globalPosition().toPoint().x()
-            self._resize_start_w = self.width()
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        horizontal, bottom = self._resize_edges(event.position())
+        if event.button() == Qt.MouseButton.LeftButton and (horizontal or bottom):
+            self._resize_origin = (horizontal, bottom, event.globalPosition().toPoint(), self.geometry())
             event.accept()
-        else:
-            super().mousePressEvent(event)
+            return
+        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent):
-        if self._resizing:
-            dx = event.globalPosition().toPoint().x() - self._resize_start_x
-            new_w = self._resize_start_w - dx
-            if SETTINGS_DOCK_WIDTH_MIN <= new_w <= SETTINGS_DOCK_WIDTH_MAX:
-                self.setMinimumWidth(new_w)
-                self.setMaximumWidth(new_w)
-                self.resize(new_w, self.height())
-                self.updateGeometry()
-                if self.parent_app:
-                    self.parent_app.settings['dock_width'] = new_w
-                    self._dirty_dock_width = new_w
-                    self._dock_save_timer.start()
+        if self._resize_origin:
+            horizontal, bottom, start, original = self._resize_origin
+            delta = event.globalPosition().toPoint() - start
+            screen = self.screen()
+            bounds = screen.availableGeometry() if screen else None
+            width, height = original.width(), original.height()
+            if horizontal:
+                max_width = SETTINGS_DOCK_WIDTH_MAX
+                if bounds:
+                    room = (original.right() - bounds.left() + 1 if horizontal < 0
+                            else bounds.right() - original.left() + 1)
+                    max_width = min(max_width, max(1, room))
+                width = min(max_width, max(SETTINGS_DOCK_WIDTH_MIN, width + horizontal * delta.x()))
+            if bottom:
+                max_height = SETTINGS_DOCK_HEIGHT_MAX
+                if bounds:
+                    max_height = min(max_height, max(1, bounds.bottom() - original.top() + 1))
+                height = min(max_height, max(SETTINGS_DOCK_HEIGHT_MIN, height + delta.y()))
+            x = original.right() + 1 - width if horizontal < 0 else original.left()
+            self.setFixedSize(width, height)
+            self.setGeometry(QRect(x, original.top(), width, height))
             event.accept()
-        elif self._orientation == '右侧' and event.position().x() < 6:
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            return
+        horizontal, bottom = self._resize_edges(event.position())
+        if horizontal and bottom:
+            cursor = Qt.CursorShape.SizeBDiagCursor if horizontal < 0 else Qt.CursorShape.SizeFDiagCursor
+        elif horizontal:
+            cursor = Qt.CursorShape.SizeHorCursor
+        elif bottom:
+            cursor = Qt.CursorShape.SizeVerCursor
         else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            super().mouseMoveEvent(event)
+            cursor = Qt.CursorShape.ArrowCursor
+        self.setCursor(cursor)
+        super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
-        self._resizing = False
-        self.setCursor(Qt.CursorShape.ArrowCursor)
-        self._flush_dock_width()
-        super().mouseReleaseEvent(event)
-
-    def _flush_dock_width(self):
-        self._dock_save_timer.stop()
-        if self._dirty_dock_width is None or not self.parent_app:
+        if event.button() == Qt.MouseButton.LeftButton and self._resize_origin:
+            horizontal, bottom, _, original = self._resize_origin
+            self._resize_origin = None
+            self.unsetCursor()
+            changes = {}
+            if horizontal and self.width() != original.width():
+                changes['dock_width'] = max(SETTINGS_DOCK_WIDTH_MIN, self.width())
+            if bottom and self.height() != original.height():
+                changes['dock_height'] = max(SETTINGS_DOCK_HEIGHT_MIN, self.height())
+            if changes and self.parent_app:
+                app = self.parent_app
+                updated = {**app.settings, **changes}
+                if app._save_document(app.data, app.group_order, updated):
+                    app.settings = updated
+                else:
+                    self.setFixedSize(original.size())
+                    self.setGeometry(original)
+            event.accept()
             return
-        self.parent_app.save_data()
-        self._dirty_dock_width = None
+        super().mouseReleaseEvent(event)

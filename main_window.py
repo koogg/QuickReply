@@ -3,7 +3,7 @@ import sys
 import uuid
 import winreg
 
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, Qt
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
     QListWidgetItem, QPushButton, QLabel, QInputDialog,
@@ -13,11 +13,15 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtGui import QAction, QIcon
 
-from config import APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH
+from config import (
+    APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH,
+    SETTINGS_DOCK_POSITION_DEFAULT,
+)
 from utils import (
     invalidate_entry_pinyin_cache, iter_matching_entries, logger, record_entry_usage, split_search_terms,
 )
 from listeners.hotkey_listener import HotKeyListenerThread
+from services.entry_management import edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order
 from services.group_tree import (
     GROUP_SEP, delete_group_tree, format_group_display,
     group_sibling_positions, insert_subgroup_order, move_group_block, rename_group_tree,
@@ -27,6 +31,7 @@ from services.group_tree import (
 from services.stats_service import clear_usage_stats, record_daily_send
 from widgets.app_ui import toolbar_icon
 from widgets.entry_delegate import EntryDelegate, make_entry_list_item
+from widgets.entry_actions import BatchEntryDialog, ShortcutOrderDialog
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
 from widgets.theme import SEARCH_HINT, apply_theme
 from widgets.editor import RichHuashuEditDialog
@@ -100,7 +105,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.group_order = []
         self.settings = {}
         self.hotkey_listener = None
-        self.dock_hotkey_listener = None
         self.quick_popup = None
         self._ai_paste_target = None
         self.floating_search = None
@@ -192,6 +196,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.entry_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.entry_list.setDragEnabled(True)
         self.entry_list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.entry_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.entry_list.customContextMenuRequested.connect(self._show_entry_context_menu)
         right_layout.addWidget(self.entry_list)
         self.empty_label = QLabel('先新建一个分组，再添加话术')
         self.empty_label.setObjectName("emptyState")
@@ -205,8 +211,11 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.add_entry_btn = self._tool_button(entry_btn_layout, toolbar_icon('entry'), '新建话术', self.add_entry)
         self.add_entry_btn.setObjectName('primaryButton')
         self.del_entry_btn = self._tool_button(entry_btn_layout, '−', '删除选中话术', self.delete_selected_entries)
-        self.move_up_btn = self._tool_button(entry_btn_layout, '↑', '话术上移', lambda: self._move_entry(-1))
-        self.move_down_btn = self._tool_button(entry_btn_layout, '↓', '话术下移', lambda: self._move_entry(1))
+        self.move_up_btn = self._tool_button(entry_btn_layout, '↑', '上移同组选中话术', lambda: self._move_entry(-1))
+        self.move_down_btn = self._tool_button(entry_btn_layout, '↓', '下移同组选中话术', lambda: self._move_entry(1))
+        self.entry_actions_btn = self._tool_button(
+            entry_btn_layout, '⋯', '话术操作与快捷短语', self._show_entry_actions,
+        )
         entry_btn_layout.addStretch()
         self.ai_btn = self._tool_button(entry_btn_layout, toolbar_icon('ai'), 'AI 辅助回复', self.open_ai_reply_dialog)
         # 设置入口（含导出/导入/清理）
@@ -251,13 +260,11 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.group_down_btn.setEnabled(0 <= sibling_index < len(siblings) - 1)
         selected = self.entry_list.selectedItems()
         self.del_entry_btn.setEnabled(bool(selected))
-        index, count = -1, 0
-        if len(selected) == 1 and selected[0] == self.entry_list.currentItem():
-            item = selected[0]
-            index = item.data(Qt.ItemDataRole.UserRole)
-            count = len(self.data.get(self._get_entry_group(item), []))
-        self.move_up_btn.setEnabled(0 < index < count)
-        self.move_down_btn.setEnabled(0 <= index < count - 1)
+        positions = self._selected_entry_positions()
+        same_group = len(positions) == 1
+        group, indices = next(iter(positions.items()), (None, set()))
+        self.move_up_btn.setEnabled(same_group and min(indices) > 0)
+        self.move_down_btn.setEnabled(same_group and max(indices) < len(self.data[group]) - 1)
 
     def _stop_listener(self, listener):
         if listener is None:
@@ -272,46 +279,40 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
     def _setup_hotkey(self):
         self.hotkey_listener = self._stop_listener(self.hotkey_listener)
-        self.dock_hotkey_listener = self._stop_listener(self.dock_hotkey_listener)
 
         self.hotkey_listener = HotKeyListenerThread(self.settings, self)
         self.hotkey_listener.hotkey_triggered.connect(self.on_hotkey_triggered)
         self.hotkey_listener.start()
-
-        dock_hotkey = self.settings.get('dock_hotkey', '')
-        if dock_hotkey:
-            dock_settings = self.settings.copy()
-            dock_settings['trigger_type'] = 'keyboard'
-            dock_settings['trigger_key'] = dock_hotkey
-            self.dock_hotkey_listener = HotKeyListenerThread(dock_settings, self)
-            self.dock_hotkey_listener.hotkey_triggered.connect(self._toggle_dock_hotkey)
-            self.dock_hotkey_listener.start()
 
     def on_hotkey_triggered(self):
         if not self.quick_popup:
             self.quick_popup = QuickSelectPopup(self)
         self.quick_popup.show_at_cursor()
 
-    def _toggle_dock_hotkey(self):
-        self._set_dock_enabled(not self.settings.get('dock_enabled', False))
+    def _toggle_dock(self):
+        self._set_dock_enabled(not self._dock_is_enabled())
+
+    def _dock_is_enabled(self):
+        return self.settings.get('dock_enabled', False) and self.settings.get('floating_search_enabled', True)
 
     def _set_dock_enabled(self, enabled):
-        if enabled == self.settings.get('dock_enabled', False):
+        if enabled == self._dock_is_enabled():
             return
         updated = {**self.settings, 'dock_enabled': enabled}
+        if enabled:
+            updated['floating_search_enabled'] = True
         if self._save_document(self.data, self.group_order, updated):
             self.settings = updated
             self._apply_float_search()
 
     def _apply_float_search(self):
-        self.exit_dock_action.setEnabled(self.settings.get('dock_enabled', False))
-        enabled = self.settings.get('dock_enabled', False) and \
-            self.settings.get('floating_search_enabled', True)
+        enabled = self._dock_is_enabled()
+        self.dock_toggle_action.setText('退出吸附' if enabled else '启用吸附')
         if enabled:
             if not self.floating_search:
                 self.floating_search = FloatingSearchWidget(self)
             self.floating_search.set_orientation(
-                self.settings.get('dock_position', '底部'))
+                self.settings.get('dock_position', SETTINGS_DOCK_POSITION_DEFAULT))
             self.floating_search.show()
             self.floating_search.raise_()
         else:
@@ -325,9 +326,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         show_action = QAction('显示窗口', self)
         show_action.triggered.connect(self.show_and_raise)
         tray_menu.addAction(show_action)
-        self.exit_dock_action = tray_menu.addAction('退出吸附')
-        self.exit_dock_action.setEnabled(False)
-        self.exit_dock_action.triggered.connect(lambda: self._set_dock_enabled(False))
+        self.dock_toggle_action = tray_menu.addAction('启用吸附')
+        self.dock_toggle_action.triggered.connect(self._toggle_dock)
         about_action = QAction(f'关于{APP_NAME}', self)
         about_action.triggered.connect(self.show_about)
         tray_menu.addAction(about_action)
@@ -360,7 +360,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         if self._backup_timer:
             self._backup_timer.stop()
         self.hotkey_listener = self._stop_listener(self.hotkey_listener)
-        self.dock_hotkey_listener = self._stop_listener(self.dock_hotkey_listener)
 
     def closeEvent(self, event):
         self.save_data()
@@ -420,6 +419,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.group_list.blockSignals(False)
         if getattr(self, 'floating_search', None):
             self.floating_search.refresh_groups()
+        if getattr(self, 'quick_popup', None):
+            self.quick_popup.refresh_shortcuts()
         self.on_group_selected()
 
     def get_current_group(self):
@@ -606,6 +607,100 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             group = self.get_current_group()
         return group
 
+    def _selected_entry_positions(self):
+        positions = {}
+        for item in self.entry_list.selectedItems():
+            group = self._get_entry_group(item)
+            index = item.data(Qt.ItemDataRole.UserRole)
+            if isinstance(index, int) and 0 <= index < len(getattr(self, 'data', {}).get(group, ())):
+                positions.setdefault(group, set()).add(index)
+        return positions
+
+    def _refresh_after_entry_update(self, positions):
+        self.refresh_group_list()
+        with QSignalBlocker(self.entry_list):
+            first = None
+            for row in range(self.entry_list.count()):
+                item = self.entry_list.item(row)
+                if item.data(Qt.ItemDataRole.UserRole) in positions.get(self._get_entry_group(item), ()):
+                    item.setSelected(True)
+                    if first is None:
+                        first = item
+            if first is not None:
+                self.entry_list.setCurrentItem(first, QItemSelectionModel.SelectionFlag.NoUpdate)
+                self.entry_list.scrollToItem(first)
+        self._update_actions()
+
+    def _show_entry_context_menu(self, pos):
+        item = self.entry_list.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self.entry_list.setCurrentItem(item)
+        self._entry_actions_menu(self.entry_list.mapToGlobal(pos))
+
+    def _show_entry_actions(self):
+        self._entry_actions_menu(self.entry_actions_btn.mapToGlobal(self.entry_actions_btn.rect().bottomLeft()))
+
+    def _entry_actions_menu(self, pos):
+        positions = self._selected_entry_positions()
+        selected = [(group, index) for group, indices in positions.items() for index in sorted(indices)]
+        menu = QMenu(self)
+        batch = menu.addAction('批量编辑颜色和标签…', self._edit_selected_entries)
+        batch.setEnabled(bool(selected))
+        menu.addSeparator()
+        add = menu.addAction('加入快捷短语栏', self._add_selected_shortcuts)
+        add.setEnabled(any('shortcut_order' not in self.data[group][index] for group, index in selected))
+        manage = menu.addAction('管理快捷短语…', self._manage_shortcuts)
+        manage.setEnabled(bool(ordered_shortcuts(self.data, self.group_order)))
+        menu.exec(pos)
+
+    def _edit_selected_entries(self):
+        positions = self._selected_entry_positions()
+        if not positions:
+            return
+        dialog = BatchEntryDialog(sum(map(len, positions.values())), self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        color, tags = dialog.changes()
+        dialog.deleteLater()
+        if not accepted or (color is None and not tags):
+            return
+        data = edit_selected_metadata(self.data, positions, color, tags)
+        if data != self.data and self._snapshot_before_batch() and self._commit_groups(data):
+            self._refresh_after_entry_update(positions)
+
+    def _snapshot_before_batch(self):
+        if self._create_pre_action_snapshot():
+            return True
+        QMessageBox.warning(self, '无法批量修改', '操作前快照创建失败。')
+        return False
+
+    def _add_selected_shortcuts(self):
+        positions = self._selected_entry_positions()
+        shortcuts = ordered_shortcuts(self.data, self.group_order)
+        order = [(group, index) for group, index, _ in shortcuts]
+        additions = [
+            (group, index) for group in self.group_order for index in sorted(positions.get(group, ()))
+            if 'shortcut_order' not in self.data[group][index]
+        ]
+        if additions:
+            self._save_shortcut_order(shortcuts, [*order, *additions])
+
+    def _manage_shortcuts(self):
+        shortcuts = ordered_shortcuts(self.data, self.group_order)
+        if not shortcuts:
+            return
+        dialog = ShortcutOrderDialog(shortcuts, self)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        order = dialog.positions()
+        dialog.deleteLater()
+        if accepted and order != [(group, index) for group, index, _ in shortcuts]:
+            self._save_shortcut_order(shortcuts, order)
+
+    def _save_shortcut_order(self, shortcuts, order):
+        positions = self._selected_entry_positions()
+        data = set_shortcut_order(self.data, shortcuts, order)
+        if self._commit_groups(data):
+            self._refresh_after_entry_update(positions)
+
     def edit_entry(self):
         item = self.entry_list.currentItem()
         if not item:
@@ -758,34 +853,31 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         event.ignore()
 
     def _move_entry(self, offset):
-        item = self.entry_list.currentItem()
-        group = self._get_entry_group(item)
-        if group not in self.data:
+        positions = self._selected_entry_positions()
+        if len(positions) != 1:
             return
-        index = item.data(Qt.ItemDataRole.UserRole)
-        target = index + offset
-        entries = self.data[group].copy()
-        if 0 <= target < len(entries):
-            entries[index], entries[target] = entries[target], entries[index]
-            if self._commit_groups({**self.data, group: entries}):
-                self.refresh_entry_list()
-                self._select_entry(group, target)
+        group, indices = next(iter(positions.items()))
+        updated = move_selected_rows(self.data[group], indices, offset)
+        if updated is None or (len(indices) > 1 and not self._snapshot_before_batch()):
+            return
+        entries, moved = updated
+        if self._commit_groups({**self.data, group: entries}):
+            self._refresh_after_entry_update({group: set(moved)})
 
     def open_settings(self):
         old_settings = dict(self.settings)
         dialog = SettingsDialog(self.settings, self, parent_app=self)
         if dialog.exec() == SettingsDialog.DialogCode.Accepted:
             updated = {**self.settings, **dialog.get_settings()}
+            updated.pop('dock_hotkey', None)
             if not self._save_document(self.data, self.group_order, updated):
                 return
             self.settings = updated
             hotkey_keys = ('trigger_type', 'trigger_key', 'double_key')
-            dock_hotkey_keys = ('dock_hotkey',)
             float_keys = ('dock_enabled', 'dock_position', 'dock_width',
                           'floating_search_enabled', 'dock_filter_mode',
                           'dock_target_processes')
-            if any(old_settings.get(k) != self.settings.get(k) for k in hotkey_keys) or \
-               any(old_settings.get(k) != self.settings.get(k) for k in dock_hotkey_keys):
+            if any(old_settings.get(k) != self.settings.get(k) for k in hotkey_keys):
                 self._setup_hotkey()
             if any(old_settings.get(k) != self.settings.get(k) for k in float_keys):
                 self._apply_float_search()

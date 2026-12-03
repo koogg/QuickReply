@@ -1,5 +1,7 @@
+from html import escape
+
 from PyQt6.QtCore import Qt, QSize, QRect
-from PyQt6.QtGui import QColor, QFontMetrics
+from PyQt6.QtGui import QColor, QFont, QFontMetrics
 
 from widgets.theme import current_theme_colors
 from PyQt6.QtWidgets import QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
@@ -7,12 +9,16 @@ from utils import get_entry_preview, make_entry_label, search_match_excerpt
 
 
 def make_entry_list_item(match, terms, preview_length, *, group_role, show_group,
-                         row=None, show_usage=False):
+                         row=None, show_usage=False, tag_badges=False):
     group, index, entry, plain = match
     preview = get_entry_preview(entry, preview_length, plain=plain)
     tags = entry.get('tags', [])
     item = QListWidgetItem(make_entry_label(preview, group, tags, show_group=show_group))
-    details = ([group] if show_group else []) + [f'#{tag}' for tag in tags]
+    details = [group] if show_group else []
+    if tag_badges and tags:
+        item.setData(EntryDelegate.TAGS, tags)
+    else:
+        details.extend(f'#{tag}' for tag in tags)
     if show_usage:
         count = int(entry.get('use_count', 0) or 0)
         if count > 0:
@@ -29,7 +35,10 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
     item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
     if row is not None and row < 9:
         item.setData(EntryDelegate.INDEX_PREFIX, f'{row + 1}. ')
-    item.setToolTip(entry.get('html_content', ''))
+    if tag_badges and tags:
+        item.setToolTip(escape('、'.join(tags)) + '<br>' + escape(plain or preview))
+    else:
+        item.setToolTip(entry.get('html_content', ''))
     return item
 
 
@@ -106,6 +115,38 @@ class EntryDelegate(QStyledItemDelegate):
     PINNED = Qt.ItemDataRole.UserRole + 6
     HIGHLIGHT_TERMS = Qt.ItemDataRole.UserRole + 8
     INDEX_PREFIX = Qt.ItemDataRole.UserRole + 9
+    TAGS = Qt.ItemDataRole.UserRole + 10
+
+    @staticmethod
+    def _draw_tag_badges(painter, line, font, tags, color, colors, terms):
+        badge_color = QColor(color)
+        if badge_color.isValid():
+            channels = [badge_color.redF(), badge_color.greenF(), badge_color.blueF()]
+            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                      for c in channels]
+            luminance = sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+            ink = QColor('#000000' if luminance > 0.179 else '#ffffff')
+        else:
+            badge_color = QColor(colors['SELECTED'])
+            ink = QColor(colors['INK'])
+        metrics = QFontMetrics(font)
+        tag_font = QFont(font)
+        available = line.width() // 2
+        for tag in tags:
+            if available < 18:
+                break
+            text = metrics.elidedText(tag, Qt.TextElideMode.ElideRight, available - 10)
+            width = metrics.horizontalAdvance(text) + 8
+            rect = QRect(line.left(), line.top(), width, line.height())
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(badge_color)
+            painter.drawRoundedRect(rect, 3, 3)
+            tag_font.setUnderline(bool(_find_highlight_spans(tag, terms)))
+            painter.setFont(tag_font)
+            painter.setPen(ink)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+            available -= width + 4
+            line.setLeft(line.left() + width + 4)
 
     def __init__(self, parent, *, numbered=False):
         super().__init__(parent)
@@ -152,10 +193,14 @@ class EntryDelegate(QStyledItemDelegate):
             painter.setPen(QColor(colors['ACCENT']))
             painter.drawText(pin_rect, flags, ' ★')
             line.setRight(pin_rect.left() - 1)
+        detail_left = line.left()
+        tags = index.data(self.TAGS)
+        if tags:
+            self._draw_tag_badges(painter, line, option.font, tags, color_hex, colors, terms)
         _draw_highlighted_text(painter, line, flags, preview, option.font, colors['INK'], terms)
 
         if details:
-            detail_rect = QRect(line.left(), line.bottom() + 1, area.right() - line.left() + 1, area.height() - line.height() - 1)
+            detail_rect = QRect(detail_left, line.bottom() + 1, area.right() - detail_left + 1, area.height() - line.height() - 1)
             font = painter.font()
             if font.pointSizeF() > 0:
                 font.setPointSizeF(max(8, font.pointSizeF() - 1))

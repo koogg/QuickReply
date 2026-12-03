@@ -4,15 +4,16 @@ import re
 import shutil
 import uuid
 
-from PyQt6.QtGui import QColor, QIcon, QImageReader, QPixmap, QTextCursor, QTextFormat
+from PyQt6.QtGui import QImageReader, QTextCursor, QTextFormat
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QTextEdit, QDialog, QVBoxLayout, QHBoxLayout, QPushButton,
     QLabel, QLineEdit, QDialogButtonBox, QMessageBox, QFileDialog
 )
 
 from widgets.app_ui import toolbar_icon
+from widgets.entry_actions import add_color_choices
 from config import (
-    ENTRY_COLORS, MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
+    MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
     EDITOR_IMAGE_MAX_WIDTH, SEGMENT_SPLIT_MARKER
 )
 from services.media_paths import resolve_media_path, to_media_relative_path
@@ -65,13 +66,7 @@ class RichHuashuEditDialog(QDialog):
 
         meta_layout.addWidget(QLabel('标记色:'))
         self.color_combo = QComboBox(self)
-        for hex_color, label in ENTRY_COLORS:
-            if hex_color:
-                pixmap = QPixmap(12, 12)
-                pixmap.fill(QColor(hex_color))
-                self.color_combo.addItem(QIcon(pixmap), label, hex_color)
-            else:
-                self.color_combo.addItem(label, '')
+        add_color_choices(self.color_combo)
         color_idx = self.color_combo.findData(color or '')
         self.color_combo.setCurrentIndex(max(0, color_idx))
         meta_layout.addWidget(self.color_combo)

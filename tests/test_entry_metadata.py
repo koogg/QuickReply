@@ -123,3 +123,126 @@ def test_favorite_filter_sorts_pinned_and_used_entries_and_records_usage(qapp, t
 
     window.deleteLater()
     qapp.processEvents()
+
+
+def test_move_selected_rows_keeps_relative_order_and_rejects_boundaries():
+    from services.entry_management import move_selected_rows
+
+    entries = ['a', 'b', 'c', 'd', 'e']
+    assert move_selected_rows(entries, [3, 1], -1) == (['b', 'a', 'd', 'c', 'e'], [0, 2])
+    assert move_selected_rows(entries, [1, 2], 1) == (['a', 'd', 'b', 'c', 'e'], [2, 3])
+    assert entries == ['a', 'b', 'c', 'd', 'e']
+    for positions, offset in (([0, 2], -1), ([2, 4], 1), ([5], -1), ([], 1), ([2], 0)):
+        assert move_selected_rows(entries, positions, offset) is None
+
+
+def test_batch_edit_and_move_save_once_and_keep_selection(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+    from services.data_store import load_json_document
+    from widgets.entry_actions import BatchEntryDialog
+
+    monkeypatch.chdir(tmp_path)
+    window = MetadataTestWindow()
+    original = [{'html_content': f'条目{i}', 'tags': ['原标签']} for i in range(5)]
+    assert window._commit_groups({'甲': original, '乙': [{'html_content': '乙组'}]}, ['甲', '乙'])
+    window.refresh_group_list('甲')
+    for row in (1, 3):
+        window.entry_list.item(row).setSelected(True)
+
+    def edit(dialog):
+        assert '2 条话术' in dialog.windowTitle()
+        dialog.color_combo.setCurrentIndex(dialog.color_combo.findData('#2e7d32'))
+        dialog.tags_edit.setText('原标签，新增,新增')
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(BatchEntryDialog, 'exec', edit)
+    save = window._save_document
+    writes = []
+
+    def tracked_save(*args):
+        writes.append(True)
+        return save(*args)
+
+    monkeypatch.setattr(window, '_save_document', tracked_save)
+    window._edit_selected_entries()
+    assert len(writes) == 1
+    snapshot, = (tmp_path / 'backup').glob('Date_snapshot_*.json')
+    assert load_json_document(snapshot)['data']['甲'] == original
+    assert window._selected_entry_positions() == {'甲': {1, 3}}
+    for i, entry in enumerate(window.data['甲']):
+        assert entry['tags'] == (['原标签', '新增'] if i in (1, 3) else ['原标签'])
+        assert entry.get('color') == ('#2e7d32' if i in (1, 3) else None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_create_pre_action_snapshot', lambda: None)
+        patch.setattr('main_window.QMessageBox.warning', lambda *args: None)
+        window._move_entry(-1)
+        assert len(writes) == 1 and window._selected_entry_positions() == {'甲': {1, 3}}
+
+    window._move_entry(-1)
+    assert len(writes) == 2
+    assert [entry['html_content'] for entry in window.data['甲']] == ['条目1', '条目0', '条目3', '条目2', '条目4']
+    assert window._selected_entry_positions() == {'甲': {0, 2}}
+    assert not window.move_up_btn.isEnabled()
+    assert load_json_document('Date.json')['data'] == window.data
+
+    window.search_edit.setText('组')
+    window.data['甲'][0]['title'] = '甲组'
+    window.refresh_entry_list()
+    for row in range(window.entry_list.count()):
+        window.entry_list.item(row).setSelected(True)
+    assert window._selected_entry_positions() == {'甲': {0}, '乙': {0}}
+    assert not window.move_up_btn.isEnabled() and not window.move_down_btn.isEnabled()
+    window.deleteLater()
+
+
+def test_shortcuts_can_be_added_reordered_removed_and_reloaded(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog
+    from services.data_store import load_json_document
+    from services.entry_management import ordered_shortcuts
+    from widgets.entry_actions import ShortcutOrderDialog
+
+    monkeypatch.chdir(tmp_path)
+    window = MetadataTestWindow()
+    assert window._commit_groups({'甲': [{'title': title} for title in ('你好', '稍等', '谢谢')]}, ['甲'])
+    window.refresh_group_list()
+    for row in range(3):
+        window.entry_list.item(row).setSelected(True)
+    window._add_selected_shortcuts()
+    window._add_selected_shortcuts()
+    assert len(ordered_shortcuts(window.data, window.group_order)) == 3
+
+    def arrange(dialog):
+        dialog.items.setCurrentRow(2)
+        dialog._move(-1)
+        dialog._move(-1)
+        dialog.items.setCurrentRow(1)
+        dialog._remove()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(ShortcutOrderDialog, 'exec', arrange)
+    window._manage_shortcuts()
+    document = load_json_document('Date.json')
+    shortcuts = ordered_shortcuts(document['data'], document['group_order'])
+    assert [entry['title'] for _, _, entry in shortcuts] == ['谢谢', '稍等']
+    assert document['data']['甲'][0] == {'title': '你好'}
+    assert document['schema_version'] == 1
+    window.deleteLater()
+
+
+@pytest.mark.parametrize('rank', [-1, True, '0'])
+def test_invalid_shortcut_order_is_rejected(rank):
+    with pytest.raises(DataValidationError, match='shortcut_order'):
+        build_document({'甲': [{'shortcut_order': rank}]}, ['甲'], {})
+
+
+def test_emoji_survives_editor_html_and_paste_text(qapp, monkeypatch, tmp_path):
+    from widgets.paste_controller import PasteControllerMixin
+
+    monkeypatch.chdir(tmp_path)
+    text = '您好 😊 👍🏽 👩‍💻'
+    dialog = RichHuashuEditDialog()
+    dialog.content_edit.insertPlainText(text)
+    operations = PasteControllerMixin()._build_paste_operations(dialog.get_html_content())
+    assert len(operations) == 1 and operations[0][-1] == text
+    dialog.deleteLater()

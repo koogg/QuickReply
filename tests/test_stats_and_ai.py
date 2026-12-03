@@ -2,6 +2,8 @@ import io
 import json
 from datetime import date, timedelta
 
+import pytest
+
 from services.ai_assistant import (
     AI_PROMPT_TEMPLATES,
     DEFAULT_SYSTEM_PROMPT,
@@ -48,7 +50,11 @@ def test_daily_stats_summary_and_clear():
     assert cleared['today_sends'] == 0
 
 
-def test_local_recall_and_mocked_ai_request():
+@pytest.mark.parametrize('base_url, model', [
+    ('https://api.example.com/v1', 'demo-model'),
+    ('https://api.deepseek.com', 'deepseek-flash'),
+])
+def test_local_recall_and_mocked_ai_request(base_url, model):
     data = {
         '物流': [
             {'title': '发货时效', 'html_content': '<p>付款后48小时内发出顺丰快递</p>', 'tags': ['发货', '快递'], 'pinned': True},
@@ -78,16 +84,18 @@ def test_local_recall_and_mocked_ai_request():
     def fake_opener(req, timeout=0):
         seen['url'] = req.full_url
         seen['auth'] = req.get_header('Authorization')
+        seen['model'] = json.loads(req.data)['model']
         return FakeResp(json.dumps({'choices': [{'message': {'content': '亲，48小时内发顺丰哦~'}}]}))
 
     reply, err = request_ai_reply(
-        'https://api.example.com/v1', 'sk-secret', 'demo-model', messages, opener=fake_opener,
+        base_url, 'sk-secret', model, messages, opener=fake_opener,
     )
     assert err == ''
     assert reply == '亲，48小时内发顺丰哦~'
     assert seen == {
-        'url': 'https://api.example.com/v1/chat/completions',
+        'url': f'{base_url}/chat/completions',
         'auth': 'Bearer sk-secret',
+        'model': model,
     }
 
 
@@ -118,6 +126,38 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     settings_dlg.ai_template_combo.setCurrentIndex(2)
     assert settings_dlg.get_settings()['ai_system_prompt'] == AI_PROMPT_TEMPLATES[2][1]
     settings_dlg.deleteLater()
+
+
+@pytest.mark.parametrize('stored, expected', [
+    ({}, ('https://api.deepseek.com', 'deepseek-flash')),
+    ({'ai_base_url': '', 'ai_model': ' '}, ('https://api.deepseek.com', 'deepseek-flash')),
+    (
+        {'ai_base_url': 'https://example.com/v1', 'ai_model': 'custom-model'},
+        ('https://example.com/v1', 'custom-model'),
+    ),
+])
+def test_ai_model_defaults_in_settings_and_generation(qapp, monkeypatch, stored, expected):
+    from unittest.mock import Mock
+
+    settings = {'ai_enabled': True, **stored}
+    settings_dialog = SettingsDialog(settings)
+    values = settings_dialog.get_settings()
+    assert (settings_dialog.ai_base_url_edit.text(), settings_dialog.ai_model_edit.text()) == expected
+    assert (values['ai_base_url'], values['ai_model']) == expected
+
+    worker = Mock()
+    monkeypatch.setattr('widgets.stats_ai_dialogs.AIReplyWorker', worker)
+    monkeypatch.setattr('widgets.stats_ai_dialogs.read_api_key', lambda _: 'test-key')
+    reply_dialog = AIReplyDialog({}, [], settings, lambda *args, **kwargs: None)
+    reply_dialog.query_edit.setPlainText('测试问题')
+    reply_dialog._generate_reply()
+    base_url, api_key, model, _, _ = worker.call_args.args
+    assert (base_url, model) == expected
+    assert api_key == 'test-key'
+    worker.return_value.start.assert_called_once()
+    reply_dialog._worker = None
+    reply_dialog.close()
+    settings_dialog.close()
 
 
 def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypatch):

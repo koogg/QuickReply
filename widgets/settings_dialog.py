@@ -2,11 +2,12 @@ from PyQt6.QtCore import Qt, QSize, QTime
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox,
-    QPushButton, QTimeEdit, QLineEdit, QMessageBox, QScrollArea, QFrame,
-    QPlainTextEdit, QTabWidget
+    QPushButton, QTimeEdit, QLineEdit, QScrollArea, QFrame,
+    QPlainTextEdit, QTabWidget, QFormLayout
 )
 from widgets.app_ui import toolbar_icon
 from config import (
+    AI_BASE_URL_DEFAULT, AI_MODEL_DEFAULT, SETTINGS_DOCK_POSITION_DEFAULT,
     BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
@@ -16,45 +17,51 @@ from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
 from services.process_matcher import normalize_process_list
 from widgets.hotkey_edit import HotkeyLineEdit
 
+DOCK_PROCESS_PRESETS = (
+    'Weixin.exe', 'WeChat.exe', 'WXWork.exe', 'QQ.exe', 'TIM.exe', 'DingTalk.exe',
+    'AliWorkbench.exe', 'PddWorkbench.exe', 'JMWorkStation.exe', '千帆客服工作台.exe',
+    '抖店工作台.exe', '飞鸽客服工作台.exe', '闲管家-闲鱼客服聊天.exe',
+    'chrome.exe', 'msedge.exe',
+)
 
 # ---- 设置项小工具 ----------------------------------------------------------
 
+def _form(parent=None):
+    form = QFormLayout(parent)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    form.setHorizontalSpacing(16)
+    form.setVerticalSpacing(10)
+    return form
+
+
 def _section(title):
-    """构造一个带标题的分组容器。"""
     box = QGroupBox(title)
-    inner = QVBoxLayout(box)
-    inner.setSpacing(6)
-    return box, inner
+    return box, _form(box)
 
 
 class BackupSection(QGroupBox):
     """备份设置区，独立成块方便复用。"""
     def __init__(self, settings):
         super().__init__('定时备份')
-        row = QHBoxLayout(self)
-        row.setSpacing(8)
+        form = _form(self)
 
         self.enabled_check = QCheckBox('启用每日定时备份')
         self.enabled_check.setChecked(settings.get('backup_enabled', False))
-        row.addWidget(self.enabled_check)
-        row.addSpacing(8)
+        form.addRow(self.enabled_check)
 
-        row.addWidget(QLabel('时间:'))
         self.time_edit = QTimeEdit()
         self.time_edit.setDisplayFormat('HH:mm')
         self.time_edit.setTime(QTime.fromString(
             settings.get('backup_time', BACKUP_TIME_DEFAULT), 'HH:mm'
         ))
-        row.addWidget(self.time_edit)
-        row.addSpacing(8)
+        form.addRow('备份时间', self.time_edit)
 
-        row.addWidget(QLabel('保留:'))
         self.keep_spin = QSpinBox()
         self.keep_spin.setRange(BACKUP_KEEP_MIN, BACKUP_KEEP_MAX)
         self.keep_spin.setValue(settings.get('backup_keep', BACKUP_KEEP_DEFAULT))
         self.keep_spin.setSuffix(' 份')
-        row.addWidget(self.keep_spin)
-        row.addStretch()
+        form.addRow('保留份数', self.keep_spin)
 
     def values(self):
         return {
@@ -86,6 +93,8 @@ class SettingsDialog(QDialog):
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             container = QWidget()
             layout = QVBoxLayout(container)
+            layout.setContentsMargins(14, 12, 14, 14)
+            layout.setSpacing(12)
             layout.setAlignment(Qt.AlignmentFlag.AlignTop)
             scroll.setWidget(container)
             tabs.addTab(scroll, toolbar_icon(icon_name), title)
@@ -98,62 +107,42 @@ class SettingsDialog(QDialog):
 
         # ---- 触发方式 -----------------------------------------------------
         box, inner = _section('触发方式')
-        trigger_row = QHBoxLayout()
-        trigger_row.setSpacing(8)
-        trigger_row.addWidget(QLabel('呼出方式:'))
         self.trigger_combo = QComboBox()
         self.trigger_combo.addItems(['鼠标中键', '自定义热键', '双击按键'])
         trigger_map = {'mouse': '鼠标中键', 'keyboard': '自定义热键', 'double_press': '双击按键'}
         raw = self.settings.get('trigger_type', 'double_press')
         self.trigger_combo.setCurrentText(trigger_map.get(raw, '双击按键'))
         self.trigger_combo.currentTextChanged.connect(self._on_trigger_type_changed)
-        trigger_row.addWidget(self.trigger_combo)
+        inner.addRow('触发方式', self.trigger_combo)
+        self.trigger_form = inner
 
         self.mouse_info = QLabel('点击鼠标中键呼出')
         self.mouse_info.setObjectName('helperText')
-        trigger_row.addWidget(self.mouse_info)
+        inner.addRow(self.mouse_info)
 
-        self.key_widget = QWidget()
-        key_layout = QHBoxLayout(self.key_widget)
-        key_layout.setContentsMargins(0, 0, 0, 0)
-        key_layout.addWidget(QLabel('热键:'))
         self.key_edit = HotkeyLineEdit()
         self.key_edit.setText(self.settings.get('trigger_key', ''))
-        key_layout.addWidget(self.key_edit, 1)
-        trigger_row.addWidget(self.key_widget, 1)
+        inner.addRow('全局快选热键', self.key_edit)
 
-        self.double_key_widget = QWidget()
-        dk_layout = QHBoxLayout(self.double_key_widget)
-        dk_layout.setContentsMargins(0, 0, 0, 0)
-        dk_layout.addWidget(QLabel('按键:'))
         self.double_key_combo = QComboBox()
         self.double_key_combo.addItems(['左Ctrl', '右Ctrl', '左Alt', '右Alt', '左Shift', '右Shift'])
         dk_map = {'<ctrl>': '左Ctrl', '<ctrl_r>': '右Ctrl', '<alt>': '左Alt',
                   '<alt_r>': '右Alt', '<shift>': '左Shift', '<shift_r>': '右Shift'}
         self.double_key_combo.setCurrentText(dk_map.get(self.settings.get('double_key', '<ctrl_r>'), '右Ctrl'))
-        dk_layout.addWidget(self.double_key_combo)
-        trigger_row.addWidget(self.double_key_widget)
-        trigger_row.addStretch()
-        inner.addLayout(trigger_row)
+        inner.addRow('双击按键', self.double_key_combo)
         general.addWidget(box)
 
         # ---- 吸附设置 -----------------------------------------------------
         box, inner = _section('吸附设置')
-        dock_row1 = QHBoxLayout()
-        dock_row1.setSpacing(8)
+        self.dock_form = inner
         self.dock_enabled_check = QCheckBox('启用吸附模式')
         self.dock_enabled_check.setChecked(self.settings.get('dock_enabled', False))
-        dock_row1.addWidget(self.dock_enabled_check)
-        dock_row1.addSpacing(8)
-        dock_row1.addWidget(QLabel('位置:'))
+        inner.addRow(self.dock_enabled_check)
         self.dock_pos_combo = QComboBox()
-        self.dock_pos_combo.addItems(['底部', '右侧'])
-        self.dock_pos_combo.setCurrentText(self.settings.get('dock_position', '底部'))
+        self.dock_pos_combo.addItems(['右侧', '底部'])
+        self.dock_pos_combo.setCurrentText(self.settings.get('dock_position', SETTINGS_DOCK_POSITION_DEFAULT))
         self.dock_pos_combo.currentTextChanged.connect(self._on_dock_pos_changed)
-        dock_row1.addWidget(self.dock_pos_combo)
-        dock_row1.addSpacing(8)
-        self.dock_width_label = QLabel('宽度:')
-        dock_row1.addWidget(self.dock_width_label)
+        inner.addRow('吸附位置', self.dock_pos_combo)
         self.dock_width_spin = QSpinBox()
         self.dock_width_spin.setRange(
             SETTINGS_DOCK_WIDTH_MIN, SETTINGS_DOCK_WIDTH_MAX
@@ -162,19 +151,8 @@ class SettingsDialog(QDialog):
             'dock_width', SETTINGS_DOCK_WIDTH_DEFAULT
         ))
         self.dock_width_spin.setSuffix(' px')
-        dock_row1.addWidget(self.dock_width_spin)
-        dock_row1.addStretch()
-        inner.addLayout(dock_row1)
+        inner.addRow('窗口宽度', self.dock_width_spin)
 
-        dock_row2 = QHBoxLayout()
-        dock_row2.setSpacing(8)
-        dock_row2.addWidget(QLabel('吸附快捷键:'))
-        self.dock_key_edit = HotkeyLineEdit()
-        self.dock_key_edit.setText(self.settings.get('dock_hotkey', ''))
-        self.dock_key_edit.setPlaceholderText('可选')
-        dock_row2.addWidget(self.dock_key_edit, 1)
-        dock_row2.addSpacing(6)
-        dock_row2.addWidget(QLabel('吸附目标:'))
         self.dock_filter_combo = QComboBox()
         self.dock_filter_combo.addItem('全部应用', 'all')
         self.dock_filter_combo.addItem('仅以下应用（白名单）', 'whitelist')
@@ -182,69 +160,55 @@ class SettingsDialog(QDialog):
         filter_idx = self.dock_filter_combo.findData(self.settings.get('dock_filter_mode', 'all'))
         self.dock_filter_combo.setCurrentIndex(max(0, filter_idx))
         self.dock_filter_combo.currentIndexChanged.connect(self._on_dock_filter_changed)
-        dock_row2.addWidget(self.dock_filter_combo, 1)
-        inner.addLayout(dock_row2)
+        inner.addRow('吸附目标', self.dock_filter_combo)
 
         self.dock_processes_widget = QWidget()
         proc_layout = QHBoxLayout(self.dock_processes_widget)
         proc_layout.setContentsMargins(0, 0, 0, 0)
-        proc_layout.addWidget(QLabel('进程名:'))
         self.dock_processes_edit = QLineEdit()
-        self.dock_processes_edit.setPlaceholderText('例如 WeChat.exe, WXWork.exe, chrome.exe')
+        self.dock_processes_edit.setPlaceholderText('例如 Weixin.exe, WXWork.exe, chrome.exe')
         self.dock_processes_edit.setText(', '.join(self.settings.get('dock_target_processes', [])))
         proc_layout.addWidget(self.dock_processes_edit, 1)
         preset_btn = QPushButton('常用预设')
-        preset_btn.setToolTip('填入常见聊天与浏览器进程名')
+        preset_btn.setToolTip('追加微信、千牛、拼多多、京麦、千帆、抖店等进程')
         preset_btn.clicked.connect(self._fill_preset_processes)
         proc_layout.addWidget(preset_btn)
-        inner.addWidget(self.dock_processes_widget)
+        inner.addRow('进程名称', self.dock_processes_widget)
         dock.addWidget(box)
 
         # ---- 通用 -----------------------------------------------------
         box, inner = _section('通用与外观')
-        checks_row = QHBoxLayout()
-        checks_row.setSpacing(12)
         self.search_check = QCheckBox('搜索窗跟随焦点')
         self.search_check.setChecked(self.settings.get('floating_search_enabled', True))
-        checks_row.addWidget(self.search_check)
+        inner.addRow(self.search_check)
 
         self.startup_check = QCheckBox('开机自启')
         self.startup_check.setChecked(self.settings.get('startup_enabled', False))
-        checks_row.addWidget(self.startup_check)
+        inner.addRow(self.startup_check)
 
         self.restore_clipboard_check = QCheckBox('发送后恢复剪贴板')
         self.restore_clipboard_check.setChecked(
             self.settings.get('restore_clipboard_after_paste', False)
         )
-        checks_row.addWidget(self.restore_clipboard_check)
-        checks_row.addStretch()
-        inner.addLayout(checks_row)
+        inner.addRow(self.restore_clipboard_check)
 
-        general_row2 = QHBoxLayout()
-        general_row2.setSpacing(8)
-        general_row2.addWidget(QLabel('发送方式:'))
         self.send_mode_combo = QComboBox()
         self.send_mode_combo.addItem('仅粘贴（手动回车发送）', 'paste_only')
         self.send_mode_combo.addItem('粘贴并自动回车直发', 'paste_and_enter')
         sm_idx = self.send_mode_combo.findData(self.settings.get('send_mode', 'paste_only'))
         self.send_mode_combo.setCurrentIndex(max(0, sm_idx))
-        general_row2.addWidget(self.send_mode_combo, 1)
-        general_row2.addSpacing(6)
-        general_row2.addWidget(QLabel('主题:'))
+        inner.addRow('发送方式', self.send_mode_combo)
         self.theme_combo = QComboBox()
         self.theme_combo.addItem('浅色', 'light')
         self.theme_combo.addItem('深色', 'dark')
         theme_idx = self.theme_combo.findData(self.settings.get('theme', 'light'))
         self.theme_combo.setCurrentIndex(max(0, theme_idx))
-        general_row2.addWidget(self.theme_combo)
-        general_row2.addSpacing(6)
-        general_row2.addWidget(QLabel('字号:'))
+        inner.addRow('主题', self.theme_combo)
         self.font_size_spin = QSpinBox()
         self.font_size_spin.setRange(9, 16)
         self.font_size_spin.setValue(int(self.settings.get('list_font_size', 9) or 9))
         self.font_size_spin.setSuffix(' pt')
-        general_row2.addWidget(self.font_size_spin)
-        inner.addLayout(general_row2)
+        inner.addRow('列表字号', self.font_size_spin)
         general.addWidget(box)
 
         # ---- AI 辅助（自带模型） -----------------------------------------
@@ -252,30 +216,21 @@ class SettingsDialog(QDialog):
         self.ai_enabled_check = QCheckBox('启用 AI 辅助回复（本地先召回话术 + 自带 OpenAI 兼容模型）')
         self.ai_enabled_check.setChecked(self.settings.get('ai_enabled', False))
         self.ai_enabled_check.toggled.connect(self._on_ai_enabled_changed)
-        ai_inner.addWidget(self.ai_enabled_check)
+        ai_inner.addRow(self.ai_enabled_check)
 
         self.ai_fields_widget = QWidget()
-        ai_layout = QVBoxLayout(self.ai_fields_widget)
+        ai_layout = _form(self.ai_fields_widget)
         ai_layout.setContentsMargins(0, 0, 0, 0)
-        ai_layout.setSpacing(6)
 
-        ai_row1 = QHBoxLayout()
-        ai_row1.setSpacing(6)
-        ai_row1.addWidget(QLabel('Base URL:'))
         self.ai_base_url_edit = QLineEdit()
-        self.ai_base_url_edit.setPlaceholderText('https://api.deepseek.com/v1')
-        self.ai_base_url_edit.setText(self.settings.get('ai_base_url', ''))
-        ai_row1.addWidget(self.ai_base_url_edit, 2)
-        ai_row1.addWidget(QLabel('模型:'))
+        self.ai_base_url_edit.setPlaceholderText(AI_BASE_URL_DEFAULT)
+        self.ai_base_url_edit.setText((self.settings.get('ai_base_url') or '').strip() or AI_BASE_URL_DEFAULT)
+        ai_layout.addRow('接口地址', self.ai_base_url_edit)
         self.ai_model_edit = QLineEdit()
-        self.ai_model_edit.setPlaceholderText('deepseek-chat')
-        self.ai_model_edit.setText(self.settings.get('ai_model', ''))
-        ai_row1.addWidget(self.ai_model_edit, 1)
-        ai_layout.addLayout(ai_row1)
+        self.ai_model_edit.setPlaceholderText(AI_MODEL_DEFAULT)
+        self.ai_model_edit.setText((self.settings.get('ai_model') or '').strip() or AI_MODEL_DEFAULT)
+        ai_layout.addRow('模型名称', self.ai_model_edit)
 
-        ai_row2 = QHBoxLayout()
-        ai_row2.setSpacing(6)
-        ai_row2.addWidget(QLabel('API Key:'))
         self.ai_key_edit = QLineEdit()
         self.ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.ai_key_edit.setPlaceholderText('由当前 Windows 用户加密保存')
@@ -285,16 +240,12 @@ class SettingsDialog(QDialog):
             self.ai_key_edit.setPlaceholderText('旧密钥无法解密，请重新填写')
             self.ai_key_edit.setToolTip(str(error))
         self._initial_api_key = self.ai_key_edit.text()
-        ai_row2.addWidget(self.ai_key_edit, 2)
-        ai_layout.addLayout(ai_row2)
-        options_row = QHBoxLayout()
-        options_row.addWidget(QLabel('参考话术:'))
+        ai_layout.addRow('API Key', self.ai_key_edit)
         self.ai_top_k_spin = QSpinBox()
         self.ai_top_k_spin.setRange(1, 15)
         self.ai_top_k_spin.setValue(int(self.settings.get('ai_top_k', 5) or 5))
         self.ai_top_k_spin.setSuffix(' 条')
-        options_row.addWidget(self.ai_top_k_spin)
-        options_row.addWidget(QLabel('模板:'))
+        ai_layout.addRow('参考条数', self.ai_top_k_spin)
         self.ai_template_combo = QComboBox()
         for name, tpl in AI_PROMPT_TEMPLATES:
             self.ai_template_combo.addItem(name, tpl)
@@ -306,36 +257,30 @@ class SettingsDialog(QDialog):
         else:
             self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
         self.ai_template_combo.currentIndexChanged.connect(self._on_ai_template_changed)
-        options_row.addWidget(self.ai_template_combo, 1)
-        ai_layout.addLayout(options_row)
+        ai_layout.addRow('提示词模板', self.ai_template_combo)
 
-        ai_row3 = QHBoxLayout()
-        ai_row3.setSpacing(6)
-        ai_row3.addWidget(QLabel('默认提示词:'))
         self.ai_prompt_edit = QPlainTextEdit()
         self.ai_prompt_edit.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
         self.ai_prompt_edit.setPlaceholderText('定义 AI 客服的角色、语气、字数与边界要求')
         self.ai_prompt_edit.setPlainText(current_prompt)
         self.ai_prompt_edit.textChanged.connect(self._on_ai_prompt_edited)
-        ai_row3.addWidget(self.ai_prompt_edit, 1)
-        ai_layout.addLayout(ai_row3)
+        ai_layout.addRow('默认提示词', self.ai_prompt_edit)
 
-        ai_inner.addWidget(self.ai_fields_widget)
+        ai_inner.addRow(self.ai_fields_widget)
         ai.addWidget(ai_box)
 
         # ---- 定时备份 -----------------------------------------------------
         self.backup_section = BackupSection(self.settings)
         data.addWidget(self.backup_section)
 
-        data_actions = QHBoxLayout()
-        manage = QPushButton('打开数据管理…')
+        actions_box, data_actions = _section('数据工具')
+        manage = QPushButton('数据管理')
         manage.clicked.connect(self._open_data_management)
-        data_actions.addWidget(manage)
-        stats_btn = QPushButton('本机使用统计…')
+        data_actions.addRow(manage)
+        stats_btn = QPushButton('使用统计')
         stats_btn.clicked.connect(self._open_usage_stats)
-        data_actions.addWidget(stats_btn)
-        data_actions.addStretch()
-        data.addLayout(data_actions)
+        data_actions.addRow(stats_btn)
+        data.addWidget(actions_box)
 
         bottom_row = QHBoxLayout()
         bottom_row.addStretch()
@@ -343,7 +288,7 @@ class SettingsDialog(QDialog):
         button_box = QDialogButtonBox()
         button_box.addButton('确定', QDialogButtonBox.ButtonRole.AcceptRole)
         button_box.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
-        button_box.accepted.connect(self._on_accept)
+        button_box.accepted.connect(self.accept)
         button_box.rejected.connect(self.reject)
         bottom_row.addWidget(button_box)
         outer_layout.addLayout(bottom_row)
@@ -405,43 +350,22 @@ class SettingsDialog(QDialog):
 
     # ---- 视图联动 -----------------------------------------------------
 
-    def _on_accept(self):
-        new_settings = self.get_settings()
-        trigger_hk = (
-            new_settings['trigger_key'].strip().lower()
-            if new_settings.get('trigger_type') == 'keyboard' else ''
-        )
-        dock_hk = new_settings.get('dock_hotkey', '').strip().lower()
-        if trigger_hk and dock_hk and trigger_hk == dock_hk:
-            QMessageBox.warning(self, '热键冲突', '全局呼出热键与吸附快捷键不能相同。')
-            return
-        self.accept()
-
     def _on_dock_pos_changed(self, pos):
-        show_width = (pos == '右侧')
-        self.dock_width_label.setVisible(show_width)
-        self.dock_width_spin.setVisible(show_width)
+        self.dock_form.setRowVisible(self.dock_width_spin, pos == '右侧')
 
     def _on_dock_filter_changed(self):
         mode = self.dock_filter_combo.currentData()
-        self.dock_processes_widget.setVisible(mode != 'all')
+        self.dock_form.setRowVisible(self.dock_processes_widget, mode != 'all')
 
     def _fill_preset_processes(self):
-        presets = [
-            'WeChat.exe', 'WXWork.exe', 'QQ.exe', 'AliWorkbench.exe',
-            'DingTalk.exe', 'chrome.exe', 'msedge.exe',
-        ]
         existing = normalize_process_list(self.dock_processes_edit.text())
-        merged = existing[:]
-        for name in presets:
-            if name.lower() not in merged:
-                merged.append(name)
+        merged = normalize_process_list([*existing, *DOCK_PROCESS_PRESETS])
         self.dock_processes_edit.setText(', '.join(merged))
 
     def _on_trigger_type_changed(self, trigger_type):
-        self.key_widget.setVisible(trigger_type == '自定义热键')
-        self.double_key_widget.setVisible(trigger_type == '双击按键')
-        self.mouse_info.setVisible(trigger_type == '鼠标中键')
+        self.trigger_form.setRowVisible(self.key_edit, trigger_type == '自定义热键')
+        self.trigger_form.setRowVisible(self.double_key_combo, trigger_type == '双击按键')
+        self.trigger_form.setRowVisible(self.mouse_info, trigger_type == '鼠标中键')
 
     def get_settings(self):
         dk_map = {'左Ctrl': '<ctrl>', '右Ctrl': '<ctrl_r>', '左Alt': '<alt>',
@@ -453,7 +377,6 @@ class SettingsDialog(QDialog):
             'double_key': dk_map[self.double_key_combo.currentText()],
             'floating_search_enabled': self.search_check.isChecked(),
             'startup_enabled': self.startup_check.isChecked(),
-            'dock_hotkey': self.dock_key_edit.text().strip(),
             'dock_position': self.dock_pos_combo.currentText(),
             'dock_width': self.dock_width_spin.value(),
             'dock_enabled': self.dock_enabled_check.isChecked(),
@@ -464,8 +387,8 @@ class SettingsDialog(QDialog):
             'theme': self.theme_combo.currentData() or 'light',
             'list_font_size': self.font_size_spin.value(),
             'ai_enabled': self.ai_enabled_check.isChecked(),
-            'ai_base_url': self.ai_base_url_edit.text().strip(),
-            'ai_model': self.ai_model_edit.text().strip(),
+            'ai_base_url': self.ai_base_url_edit.text().strip() or AI_BASE_URL_DEFAULT,
+            'ai_model': self.ai_model_edit.text().strip() or AI_MODEL_DEFAULT,
             'ai_top_k': self.ai_top_k_spin.value(),
             'ai_system_prompt': self.ai_prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
         }

@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
     QComboBox, QPlainTextEdit, QApplication,
 )
 
+from config import AI_BASE_URL_DEFAULT, AI_MODEL_DEFAULT
 from services.ai_assistant import (
     AI_PROMPT_TEMPLATES, AIReplyWorker, DEFAULT_SYSTEM_PROMPT,
     build_chat_messages, recall_relevant_entries,
@@ -266,9 +267,9 @@ class AIReplyDialog(QDialog):
         self.generate_btn.setEnabled(False)
         self.status_label.setText('正在调用模型生成建议，请稍候…')
         self._worker = AIReplyWorker(
-            self.settings.get('ai_base_url', ''),
+            (self.settings.get('ai_base_url') or '').strip() or AI_BASE_URL_DEFAULT,
             api_key,
-            self.settings.get('ai_model', ''),
+            (self.settings.get('ai_model') or '').strip() or AI_MODEL_DEFAULT,
             messages,
             self,
         )

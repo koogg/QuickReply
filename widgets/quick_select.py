@@ -10,6 +10,7 @@ from PyQt6.QtWidgets import (
 from widgets.app_ui import toolbar_icon
 from config import MENU_PREVIEW_LENGTH
 from services.group_tree import format_group_display
+from widgets.entry_actions import ShortcutBar
 from widgets.entry_delegate import EntryDelegate, make_entry_list_item
 from widgets.theme import SEARCH_HINT
 from utils import iter_matching_entries, split_search_terms
@@ -60,6 +61,8 @@ class QuickSelectPopup(QWidget):
         close_btn.setToolTip('关闭')
         search_layout.addWidget(close_btn)
         main_layout.addLayout(search_layout)
+        self.shortcut_bar = ShortcutBar(self._send_position, self)
+        main_layout.addWidget(self.shortcut_bar)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setHandleWidth(1)
@@ -109,6 +112,7 @@ class QuickSelectPopup(QWidget):
         main_layout.addWidget(splitter)
 
     def _load_data(self):
+        self.refresh_shortcuts()
         self.group_list.blockSignals(True)
         self.group_list.clear()
         for g in self.parent_app.group_order:
@@ -210,13 +214,15 @@ class QuickSelectPopup(QWidget):
     def _on_search(self, text):
         self._refresh_entries(text.strip().lower())
 
+    def refresh_shortcuts(self):
+        self.shortcut_bar.refresh(self.parent_app.data, self.parent_app.group_order)
+
     def _send_entry(self, item):
-        if not item:
-            return
-        idx = item.data(Qt.ItemDataRole.UserRole)
-        group = item.data(self.ENTRY_GROUP_ROLE) or self._current_group()
-        if not group:
-            return
+        if item:
+            self._send_position(item.data(self.ENTRY_GROUP_ROLE) or self._current_group(),
+                                item.data(Qt.ItemDataRole.UserRole))
+
+    def _send_position(self, group, idx):
         entries = self.parent_app.data.get(group, [])
         if idx < 0 or idx >= len(entries):
             return

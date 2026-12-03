@@ -136,3 +136,39 @@ def test_quick_select_numeric_shortcut_sends_entry(qapp):
     QTest.keyClick(popup.entry_list, Qt.Key.Key_4)
     qapp.processEvents()
     assert [call[0] for call in parent.paste_calls] == ['<p>第2条</p>', '<p>第4条</p>']
+def test_shortcut_buttons_share_paste_flow_in_quick_select_and_right_dock(qapp):
+    from widgets.search_widget import FloatingSearchWidget
+
+    parent = FakeParent()
+    parent.settings = {'dock_position': '右侧'}
+    parent.data = {
+        '默认组': [
+            {'html_content': '<p>未添加</p>'},
+            {'html_content': '<p>第二条</p>', 'shortcut_order': 9},
+            {'html_content': '<p>第一条</p>', 'shortcut_order': 1},
+        ],
+    }
+    popup = QuickSelectPopup(parent)
+    popup.target_hwnd, popup.target_focus_hwnd = 20, 21
+    popup.show()
+    assert popup.shortcut_bar.isVisible()
+    popup.shortcut_bar.row.itemAt(0).widget().click()
+    qapp.processEvents()
+    assert not popup.isVisible()
+    assert parent.paste_calls == [
+        ('<p>第一条</p>', {'target_hwnd': 20, 'target_focus_hwnd': 21}),
+    ]
+
+    dock = FloatingSearchWidget(parent)
+    dock.show()
+    dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd = 30, 31
+    assert dock.shortcut_bar.isVisible()
+    dock.shortcut_bar.row.itemAt(1).widget().click()
+    assert parent.paste_calls[-1] == (
+        '<p>第二条</p>', {'target_hwnd': 30, 'target_focus_hwnd': 31},
+    )
+    dock.set_orientation('底部')
+    assert not dock.shortcut_bar.isVisible()
+    dock.stop_dock()
+    popup.deleteLater()
+    dock.deleteLater()

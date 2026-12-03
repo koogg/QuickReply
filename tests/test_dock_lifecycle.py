@@ -1,4 +1,5 @@
 import json
+import pytest
 
 from PyQt6.QtCore import QEvent
 from PyQt6.QtTest import QTest
@@ -21,14 +22,14 @@ def test_tray_exit_across_repeated_dock_sessions(qapp, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
     window = DockTestWindow()
-    action = next(a for a in window.tray_icon.contextMenu().actions() if a.text() == '退出吸附')
-    assert not action.isEnabled()
+    action = window.dock_toggle_action
+    assert action.isEnabled() and action.text() == '启用吸附'
     for index in range(100):
         orientation = '右侧' if index % 2 else '底部'
         window.settings['dock_position'] = orientation
-        window._toggle_dock_hotkey()
+        action.trigger()
         dock = window.floating_search
-        assert dock.isVisible() and dock.position_timer.isActive() and action.isEnabled()
+        assert dock.isVisible() and dock.position_timer.isActive() and action.text() == '退出吸附'
         dock.search_edit.setText('测试')
         assert dock.search_timer.isActive()
         if orientation == '右侧':
@@ -40,9 +41,9 @@ def test_tray_exit_across_repeated_dock_sessions(qapp, monkeypatch, tmp_path):
         action.trigger()
         qapp.processEvents()
         qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        assert not dock.isVisible() and not action.isEnabled()
+        assert not dock.isVisible() and action.text() == '启用吸附'
         assert not any(timer.isActive() for timer in
-                       (dock.position_timer, dock.search_timer, dock._dock_save_timer))
+                       (dock.position_timer, dock.search_timer))
         assert not dock.findChildren(QMenu)
         assert dock.last_tracked_hwnd is None and not dock.search_edit.text()
     QTest.qWait(200)
@@ -53,19 +54,95 @@ def test_tray_exit_across_repeated_dock_sessions(qapp, monkeypatch, tmp_path):
     window.deleteLater()
 
 
-def test_tray_exit_when_follow_disabled_and_save_fails(qapp, monkeypatch, tmp_path):
+def test_tray_enable_when_follow_disabled_and_save_fails(qapp, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
     window = DockTestWindow()
     window.settings.update(dock_enabled=True, floating_search_enabled=False)
     window._apply_float_search()
-    assert window.floating_search is None and window.exit_dock_action.isEnabled()
+    action = window.dock_toggle_action
+    assert window.floating_search is None and action.text() == '启用吸附'
     with monkeypatch.context() as patch:
         patch.setattr(window, '_save_document', lambda *args: False)
-        window.exit_dock_action.trigger()
-    assert window.settings['dock_enabled'] and window.exit_dock_action.isEnabled()
-    window.exit_dock_action.trigger()
+        action.trigger()
+    assert not window.settings['floating_search_enabled'] and action.text() == '启用吸附'
+    action.trigger()
+    assert window.floating_search.isVisible() and action.text() == '退出吸附'
+    assert window.floating_search._orientation == '右侧'
+    action.trigger()
     assert not window.settings['dock_enabled']
+    window.deleteLater()
+
+
+def test_resize_drag_persists_both_dimensions_and_rolls_back_on_failure(qapp, monkeypatch, tmp_path):
+    from PyQt6.QtCore import QPoint, QPointF, QRect, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from widgets.search_widget import FloatingSearchWidget
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    window = DockTestWindow()
+    window.settings['dock_position'] = '右侧'
+    window.dock_toggle_action.trigger()
+    dock = window.floating_search
+    dock.move(dock.screen().availableGeometry().topLeft() + QPoint(30, 30))
+
+    def drag_corner(dx, dy):
+        local = QPoint(dock.width() - 2, dock.height() - 2)
+        start = dock.mapToGlobal(local)
+        left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+        modifiers = Qt.KeyboardModifier.NoModifier
+        qapp.sendEvent(dock, QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(local), QPointF(start),
+                                       left, left, modifiers))
+        target = start + QPoint(dx, dy)
+        qapp.sendEvent(dock, QMouseEvent(QEvent.Type.MouseMove, QPointF(local), QPointF(target),
+                                       none, left, modifiers))
+        qapp.sendEvent(dock, QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(local), QPointF(target),
+                                       left, none, modifiers))
+
+    drag_corner(70, -50)
+    assert (dock.width(), dock.height()) == (330, 370)
+    saved = json.loads((tmp_path / 'Date.json').read_text('utf-8'))['settings']
+    assert (saved['dock_width'], saved['dock_height']) == (330, 370)
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_save_document', lambda *args: False)
+        drag_corner(20, -30)
+    assert (dock.width(), dock.height()) == (330, 370)
+    assert window.settings['dock_height'] == 370
+
+    dock._apply_right_size(target_height=240, screen_area=QRect(0, 0, 300, 300))
+    assert (dock.width(), dock.height()) == (300, 300)
+    assert (window.settings['dock_width'], window.settings['dock_height']) == (330, 370)
+    window.dock_toggle_action.trigger()
+    window.dock_toggle_action.trigger()
+    assert (dock.width(), dock.height()) == (330, 370)
+    dock.stop_dock()
+    dock.deleteLater()
+    window.deleteLater()
+
+
+def test_right_dock_renders_tag_badge_using_entry_mark_color(qapp, monkeypatch):
+    from widgets.entry_delegate import EntryDelegate
+    from widgets.search_widget import FloatingSearchWidget
+
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    window = DockTestWindow()
+    window.settings['dock_position'] = '右侧'
+    window.data['演示'][0].update(tags=['库存', '售前'], color='#2e7d32')
+    dock = FloatingSearchWidget(window)
+    dock.show()
+    item = dock.result_list.item(0)
+    assert item.data(EntryDelegate.TAGS) == ['库存', '售前']
+    assert item.data(EntryDelegate.DETAILS) == '演示'
+    assert '库存、售前' in item.toolTip()
+    image = dock.result_list.grab().toImage()
+    rect = dock.result_list.visualItemRect(item)
+    assert sum(image.pixelColor(x, y).name() == '#2e7d32'
+               for x in range(25, 110) for y in range(rect.height())) > 20
+    dock.stop_dock()
+    dock.deleteLater()
     window.deleteLater()
 
 
@@ -91,9 +168,85 @@ def test_own_window_does_not_replace_external_target(qapp, monkeypatch):
     widget.last_tracked_hwnd = 99
     widget.last_tracked_focus_hwnd = 100
     api = SimpleNamespace(GetForegroundWindow=lambda: 5, IsWindow=lambda hwnd: True,
-                          IsIconic=lambda hwnd: False)
+                          IsIconic=lambda hwnd: False, IsWindowVisible=lambda hwnd: True)
     monkeypatch.setattr(search, 'win32gui', api)
     monkeypatch.setattr(search, 'is_shell_surface_window', lambda *args: False)
     monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, os.getpid()))
     widget.update_position()
     assert (widget.last_tracked_hwnd, widget.last_tracked_focus_hwnd) == (99, 100)
+
+
+@pytest.mark.parametrize('invalid_state', ['closed', 'hidden', 'minimized'])
+def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypatch, invalid_state):
+    from types import SimpleNamespace
+    import widgets.search_widget as search
+
+    window = DockTestWindow()
+    window.settings.update(dock_position='右侧', dock_filter_mode='whitelist',
+                           dock_target_processes=['weixin.exe'])
+    foreground = None
+    valid = True
+    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+        GetForegroundWindow=lambda: foreground,
+        IsWindow=lambda hwnd: hwnd != 99 or valid or invalid_state != 'closed',
+        IsWindowVisible=lambda hwnd: hwnd != 99 or valid or invalid_state != 'hidden',
+        IsIconic=lambda hwnd: hwnd == 99 and not valid and invalid_state == 'minimized',
+    ))
+    monkeypatch.setattr(search, 'is_shell_surface_window', lambda hwnd, api: hwnd == 10)
+    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, 999999))
+    monkeypatch.setattr(search, 'get_window_process_name',
+                        lambda hwnd: 'weixin.exe' if hwnd == 101 else 'notepad.exe')
+    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *args: hwnd + 1)
+
+    dock = search.FloatingSearchWidget(window)
+    dock.show()
+    dock.pin_btn.setChecked(True)
+    dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd = 99, 100
+    foreground = 10
+    dock.update_position()
+    assert dock.isVisible() and dock.last_tracked_hwnd == 99
+
+    valid = False
+    dock.update_position()
+    assert not dock.isVisible() and dock.position_timer.isActive()
+    assert (dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd) == (None, None)
+
+    foreground = 77
+    dock.update_position()
+    assert not dock.isVisible() and dock.last_tracked_hwnd is None
+    foreground = 101
+    dock.update_position()
+    assert dock.isVisible() and dock.position_timer.isActive()
+    assert (dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd) == (101, 102)
+    dock.stop_dock()
+    dock.deleteLater()
+    window.deleteLater()
+
+
+def test_native_minimize_hides_dock_when_no_other_target_is_foreground(qapp, monkeypatch):
+    from PyQt6.QtWidgets import QWidget
+    import widgets.search_widget as search
+
+    if qapp.platformName() != 'windows':
+        pytest.skip('需要 Windows 原生窗口')
+    monkeypatch.setattr(search.win32gui, 'GetForegroundWindow', lambda: 0)
+    target = QWidget()
+    target.show()
+    dock = search.FloatingSearchWidget()
+    dock.show()
+    assert dock._orientation == '右侧'
+    hwnd = int(target.winId())
+    dock.last_tracked_hwnd = hwnd
+    qapp.processEvents()
+    assert search.is_visible_window(hwnd, search.win32gui) and dock.isVisible()
+
+    target.showMinimized()
+    qapp.processEvents()
+    dock.update_position()
+    assert search.win32gui.IsIconic(hwnd)
+    assert not dock.isVisible() and dock.last_tracked_hwnd is None
+    assert dock.position_timer.isActive()
+    dock.stop_dock()
+    target.close()
+    dock.deleteLater()
+    target.deleteLater()

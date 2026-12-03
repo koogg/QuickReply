@@ -93,10 +93,9 @@ def validate_document(document):
                     raise DataValidationError(f'{prefix}的 {str_field} 必须是字符串')
             if 'pinned' in entry and not isinstance(entry['pinned'], bool):
                 raise DataValidationError(f'{prefix}的 pinned 必须是布尔值')
-            if 'use_count' in entry:
-                count = entry['use_count']
-                if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-                    raise DataValidationError(f'{prefix}的 use_count 必须是非负整数')
+            for field in ('use_count', 'shortcut_order'):
+                if field in entry and (type(entry[field]) is not int or entry[field] < 0):
+                    raise DataValidationError(f'{prefix}的 {field} 必须是非负整数')
 
     _validate_string_list(document.get('group_order'), 'group_order')
     if not isinstance(document.get('settings'), dict):

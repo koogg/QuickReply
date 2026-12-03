@@ -61,6 +61,7 @@ def test_right_dock_group_browser_and_pin_state(qapp, monkeypatch):
         GetForegroundWindow=lambda: 123,
         IsWindow=lambda h: True,
         IsIconic=lambda h: False,
+        IsWindowVisible=lambda h: True,
     )
     monkeypatch.setattr(search, 'win32gui', api)
     monkeypatch.setattr(search, 'is_shell_surface_window', lambda *args: False)
@@ -76,3 +77,18 @@ def test_right_dock_group_browser_and_pin_state(qapp, monkeypatch):
     assert not dock.position_timer.isActive()
     dock.deleteLater()
     window.deleteLater()
+
+
+def test_dock_presets_cover_support_clients_and_merge_without_duplicates(qapp):
+    from widgets.settings_dialog import SettingsDialog
+
+    dialog = SettingsDialog({'dock_target_processes': ['CustomChat.exe', 'WEIXIN.EXE']})
+    dialog._fill_preset_processes()
+    dialog._fill_preset_processes()
+    targets = dialog.get_settings()['dock_target_processes']
+    assert targets[:2] == ['customchat.exe', 'weixin.exe']
+    assert len(targets) == len(set(targets))
+    for exe in ('WeChat.exe', 'Weixin.exe', 'PddWorkbench.exe', 'JMWorkStation.exe',
+                '千帆客服工作台.exe', '飞鸽客服工作台.exe', '抖店工作台.exe'):
+        assert matches_process_filter(exe, 'whitelist', targets)
+    dialog.deleteLater()

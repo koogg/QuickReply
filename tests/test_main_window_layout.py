@@ -317,9 +317,9 @@ def test_legacy_hotkeys_do_not_register_or_appear_in_lists(qapp, monkeypatch):
     assert key not in window.entry_list.item(0).data(EntryDelegate.DETAILS)
     factory = Mock(side_effect=lambda *args: Mock())
     monkeypatch.setattr('main_window.HotKeyListenerThread', factory)
-    window.hotkey_listener = window.dock_hotkey_listener = None
+    window.hotkey_listener = None
     window._setup_hotkey()
-    assert [call.args[0]['trigger_key'] for call in factory.call_args_list] == [key, '<ctrl>+d']
+    factory.assert_called_once_with(window.settings, window)
     assert window.data['售后'][0]['hotkey'] == key
 
 
@@ -349,13 +349,13 @@ def test_dock_scope_and_empty_states(qapp):
 
 
 def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
-    from PyQt6.QtWidgets import QTabWidget, QDialog
+    from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QTabWidget
     from widgets.settings_dialog import SettingsDialog
     window = LayoutOnlyWindow()
     key = '<ctrl>+<alt>+q'
     window.data = {'售后': [{'html_content': '退款', 'hotkey': key}]}
     window.group_order = ['售后']
-    dialog = SettingsDialog({'trigger_type': 'keyboard', 'trigger_key': key}, window)
+    dialog = SettingsDialog({'trigger_type': 'keyboard', 'trigger_key': key, 'dock_hotkey': key}, window)
     tabs = dialog.findChild(QTabWidget)
     assert [tabs.tabText(i) for i in range(tabs.count())] == ['快捷与通用', '吸附', 'AI 辅助', '数据与备份']
     icons = [tabs.tabIcon(i).pixmap(18, 18).toImage() for i in range(tabs.count())]
@@ -363,9 +363,27 @@ def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
         assert any(icon.pixelColor(x, y).alpha() for x in range(18) for y in range(18))
         assert icon not in icons[:index]
     dialog.show()
+    assert dialog.trigger_combo.y() < dialog.key_edit.y()
+    assert dialog.send_mode_combo.y() < dialog.theme_combo.y() < dialog.font_size_spin.y()
+    tabs.setCurrentIndex(1)
+    assert dialog.dock_pos_combo.currentText() == '右侧'
+    assert dialog.dock_width_spin.isVisible()
+    dialog.dock_pos_combo.setCurrentText('底部')
+    assert not dialog.dock_width_spin.isVisible()
+    assert not dialog.dock_form.labelForField(dialog.dock_width_spin).isVisible()
+    assert not dialog.dock_processes_widget.isVisible()
+    dialog.dock_filter_combo.setCurrentIndex(dialog.dock_filter_combo.findData('whitelist'))
+    assert dialog.dock_processes_widget.isVisible()
+    assert 'dock_hotkey' not in dialog.get_settings()
     tabs.setCurrentIndex(2)
     dialog.ai_enabled_check.setChecked(True)
     assert dialog.ai_prompt_edit.isVisible()
     assert dialog.ai_prompt_edit.height() >= dialog.fontMetrics().lineSpacing() * 5
-    dialog._on_accept()
+    assert dialog.ai_base_url_edit.y() < dialog.ai_model_edit.y() < dialog.ai_key_edit.y()
+    tabs.setCurrentIndex(3)
+    backup = dialog.backup_section
+    assert backup.enabled_check.y() < backup.time_edit.y() < backup.keep_spin.y()
+    buttons = dialog.findChild(QDialogButtonBox)
+    next(button for button in buttons.buttons()
+         if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole).click()
     assert dialog.result() == QDialog.DialogCode.Accepted

@@ -38,7 +38,7 @@ MEDIA_REFERENCE_RE = re.compile(
 
 LOCAL_SETTINGS = frozenset({
     'trigger_type', 'trigger_key', 'double_key',
-    'dock_enabled', 'dock_position', 'dock_width', 'dock_hotkey',
+    'dock_enabled', 'dock_position', 'dock_width', 'dock_height', 'dock_hotkey',
     'floating_search_enabled', 'startup_enabled',
     'backup_enabled', 'backup_time', 'backup_keep', 'window_geometry',
 })

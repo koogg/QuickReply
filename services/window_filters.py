@@ -9,6 +9,11 @@ SHELL_SURFACE_CLASSES = frozenset({
 })
 
 
+def is_visible_window(hwnd, win32_api):
+    return bool(hwnd and win32_api.IsWindow(hwnd) and win32_api.IsWindowVisible(hwnd)
+                and not win32_api.IsIconic(hwnd))
+
+
 def is_shell_surface_window(hwnd, win32_api):
     """判断句柄是否属于任务栏、托盘、隐藏图标弹层或桌面。"""
     if not hwnd or win32_api is None:
