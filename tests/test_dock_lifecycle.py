@@ -18,6 +18,43 @@ class DockTestWindow(KefuHelperApp):
         self._setup_tray()
 
 
+def test_tray_menu_toggles_main_window_and_restores_minimized(qapp, monkeypatch):
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    window = DockTestWindow()
+    saved = []
+    monkeypatch.setattr(window, 'save_data', lambda: saved.append('data'))
+    monkeypatch.setattr(window, '_save_geometry', lambda: saved.append('geometry'))
+    menu = window.tray_icon.contextMenu()
+    action = menu.actions()[0]
+
+    assert action.text() == '显示窗口'
+    action.trigger()
+    menu.aboutToShow.emit()
+    assert window.isVisible() and action.text() == '隐藏窗口'
+
+    action.trigger()
+    menu.aboutToShow.emit()
+    assert not window.isVisible() and action.text() == '显示窗口'
+    assert saved == ['data', 'geometry']
+
+    window.showMinimized()
+    menu.aboutToShow.emit()
+    assert action.text() == '显示窗口'
+    action.trigger()
+    menu.aboutToShow.emit()
+    assert window.isVisible() and not window.isMinimized() and action.text() == '隐藏窗口'
+
+    window.close()
+    menu.aboutToShow.emit()
+    assert not window.isVisible() and action.text() == '显示窗口'
+    window.on_tray_activated(QSystemTrayIcon.ActivationReason.DoubleClick)
+    menu.aboutToShow.emit()
+    assert window.isVisible() and action.text() == '隐藏窗口'
+    assert window.dock_toggle_action.text() == '启用吸附'
+    window.hide()
+    window.deleteLater()
+
+
 def test_tray_exit_across_repeated_dock_sessions(qapp, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)

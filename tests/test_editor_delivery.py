@@ -64,7 +64,7 @@ def add_from_editor(qapp, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('parts', [
     ['纯文字'], ['A'], ['A', 'B'], ['开头', 'A', '中间', 'B', '结尾'], ['A', '结尾'],
-    ['开头', '图片', '结尾'],
+    ['开头', '图片', '结尾'], ['第一行\n第二行'],
 ])
 def test_saved_content_preserves_order_and_file_bytes(add_from_editor, parts):
     window, html = add_from_editor(parts)
@@ -115,6 +115,16 @@ def test_mixed_reply_reaches_receiving_editor(qapp, add_from_editor, monkeypatch
     assert receiver.toPlainText() == '开头中间结尾'
     QTest.qWait(150)
     assert window._paste_target_hwnd is None
+
+
+def test_editor_opens_legacy_marker_as_line_break(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QPushButton
+
+    monkeypatch.chdir(tmp_path)
+    dialog = RichHuashuEditDialog('<p>第一句[分段]第二句</p>')
+    assert all(button.text() != '插入分段符' for button in dialog.findChildren(QPushButton))
+    assert dialog.content_edit.toPlainText() == '第一句\n第二句'
+    assert '[分段]' not in dialog.get_html_content()
 
 
 def test_append_after_reopening_attachment(add_from_editor):

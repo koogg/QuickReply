@@ -346,5 +346,5 @@ class AIReplyDialog(QDialog):
         self.accept()
         QTimer.singleShot(0, lambda: callback(
             html, target_hwnd=target_hwnd, target_focus_hwnd=target_focus_hwnd,
-            auto_enter=False, split_segments=False,
+            auto_enter=False, normalize_legacy_breaks=False,
         ))

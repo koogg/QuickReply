@@ -76,15 +76,33 @@ def test_paste_without_target_does_not_start_queue(monkeypatch):
     controller._do_paste_text('<p>测试文本</p>')
 
 
-def test_build_paste_operations_splits_segments_and_appends_auto_enter():
+@pytest.mark.parametrize('html', [
+    '<p>第一句[分段]第二句</p>',
+    '<p>第一句<br />第二句</p>',
+    '<p>第一句</p><p>第二句</p>',
+])
+@pytest.mark.parametrize('auto_enter', [False, True])
+def test_build_paste_operations_preserves_line_breaks_without_sending_early(html, auto_enter):
     controller = paste_controller.PasteControllerMixin()
-    ops = controller._build_paste_operations(
-        '<p>第一句[分段]第二句</p>', auto_enter=True
-    )
+    ops = controller._build_paste_operations(html, auto_enter=auto_enter)
+    assert [op[0] for op in ops] == (['html', 'enter'] if auto_enter else ['html'])
+    assert ops[0][2] == '第一句\n第二句'
 
-    assert [op[0] for op in ops] == ['html', 'enter', 'html', 'enter']
-    assert ops[0][2] == '第一句'
-    assert ops[2][2] == '第二句'
+
+def test_legacy_reply_break_outside_attachment_link(tmp_path, monkeypatch):
+    from utils import normalize_legacy_reply_breaks
+
+    monkeypatch.chdir(tmp_path)
+    attachment = tmp_path / 'media_files' / 'files' / '[分段].txt'
+    attachment.parent.mkdir(parents=True)
+    attachment.write_text('旧附件', encoding='utf-8')
+    link = '<a href="files/[分段].txt">[分段].txt</a>'
+    html = f'<p>第一句[分段]第二句{link}</p>'
+    assert normalize_legacy_reply_breaks(html) == f'<p>第一句<br />第二句{link}</p>'
+    ops = paste_controller.PasteControllerMixin()._build_paste_operations(html, auto_enter=True)
+    assert [op[0] for op in ops] == ['html', 'file', 'enter']
+    assert ops[0][2] == '第一句\n第二句'
+    assert ops[1][1] == str(attachment)
 
 
 def test_clipboard_snapshot_and_restore(qapp):

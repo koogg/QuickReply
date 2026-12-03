@@ -1,5 +1,5 @@
 APP_NAME = '快捷回复'
-APP_VERSION = '1.1.2'
+APP_VERSION = '1.1.3'
 APP_AUTHOR = 'KOOGG'
 APP_WINDOW_TITLE = f'{APP_NAME} v{APP_VERSION}'
 
@@ -13,10 +13,9 @@ MEDIA_FILES_SUBDIR = 'files'
 MENU_PREVIEW_LENGTH = 45
 LIST_PREVIEW_LENGTH = 45
 EDITOR_IMAGE_MAX_WIDTH = 50           # 编辑器内 img 显示宽度（仅用于显示，不写入保存内容）
-PASTE_TEXT_DELAY_MS = 80              # 分段文本粘贴后处理下一项的间隔(ms)
+PASTE_TEXT_DELAY_MS = 80              # 文本粘贴后处理下一项的间隔(ms)
 PASTE_FILE_DELAY_MS = 250             # 文件粘贴后处理下一项的间隔(ms)
-PASTE_ENTER_DELAY_MS = 120            # 分段回车发送后处理下一段的间隔(ms)
-SEGMENT_SPLIT_MARKER = '[分段]'       # 话术内多条连续发送的分段标记
+PASTE_ENTER_DELAY_MS = 120            # 末尾回车后结束粘贴流程的间隔(ms)
 BACKUP_TIME_DEFAULT = '12:00'
 BACKUP_KEEP_DEFAULT = 10
 BACKUP_KEEP_MIN = 1

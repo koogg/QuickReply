@@ -9,13 +9,13 @@ from PyQt6.QtWidgets import QApplication
 
 from config import (
     APP_NAME, MEDIA_BASE_DIR, PASTE_ENTER_DELAY_MS,
-    PASTE_FILE_DELAY_MS, PASTE_TEXT_DELAY_MS, SEGMENT_SPLIT_MARKER,
+    PASTE_FILE_DELAY_MS, PASTE_TEXT_DELAY_MS,
 )
 from services.media_paths import resolve_media_path
 from services.window_activation import (
     activate_window, send_ctrl_v, send_enter, target_focus_restored,
 )
-from utils import logger
+from utils import logger, normalize_legacy_reply_breaks
 
 
 WM_PASTE = 0x0302
@@ -24,9 +24,6 @@ ATTACHMENT_LINK_RE = re.compile(
     r'(?P<path>[^"\']+)(?P=quote)[^>]*>.*?</a\s*>',
     re.IGNORECASE | re.DOTALL,
 )
-SEGMENT_SPLIT_RE = re.compile(re.escape(SEGMENT_SPLIT_MARKER))
-
-
 
 class PasteControllerMixin:
     """粘贴 / 发送话术的全部逻辑。
@@ -36,7 +33,7 @@ class PasteControllerMixin:
     """
 
     def _do_paste_text(self, html_content, target_hwnd=None, target_focus_hwnd=None,
-                       auto_enter=None, split_segments=True):
+                       auto_enter=None, normalize_legacy_breaks=True):
         sequence_id = getattr(self, '_paste_sequence_id', 0) + 1
         self._paste_sequence_id = sequence_id
         if not target_hwnd:
@@ -54,32 +51,27 @@ class PasteControllerMixin:
         self._paste_target_hwnd = target_hwnd
         self._paste_target_focus_hwnd = target_focus_hwnd
         self._paste_operations = iter(self._build_paste_operations(
-            html_content, auto_enter=auto_enter, split_segments=split_segments,
+            html_content, auto_enter=auto_enter, normalize_legacy_breaks=normalize_legacy_breaks,
         ))
         self._run_next_paste_operation(sequence_id)
 
-    def _build_paste_operations(self, html_content, *, auto_enter=False, split_segments=True):
-        """按编辑时的先后顺序拆分文本片段、文件附件和分段回车动作。"""
+    def _build_paste_operations(self, html_content, *, auto_enter=False, normalize_legacy_breaks=True):
+        """按顺序粘贴富文本和文件，仅在直发模式下追加一次回车。"""
+        html = html_content or ''
+        if normalize_legacy_breaks:
+            html = normalize_legacy_reply_breaks(html)
         abs_base = os.path.abspath(MEDIA_BASE_DIR)
         operations = []
-        segments = SEGMENT_SPLIT_RE.split(html_content or '') if split_segments else [html_content or '']
-        for seg_idx, segment_html in enumerate(segments):
-            if seg_idx > 0 and operations and operations[-1][0] != 'enter':
-                operations.append(('enter',))
-            cursor = 0
-            for match in ATTACHMENT_LINK_RE.finditer(segment_html):
-                full_path = resolve_media_path(
-                    abs_base, match.group('path'), must_exist=True
-                )
-                if not full_path:
-                    continue
-                self._append_html_operation(
-                    operations, segment_html[cursor:match.start()]
-                )
-                operations.append(('file', full_path))
-                cursor = match.end()
-            self._append_html_operation(operations, segment_html[cursor:])
-        if auto_enter and operations and operations[-1][0] != 'enter':
+        cursor = 0
+        for match in ATTACHMENT_LINK_RE.finditer(html):
+            full_path = resolve_media_path(abs_base, match.group('path'), must_exist=True)
+            if not full_path:
+                continue
+            self._append_html_operation(operations, html[cursor:match.start()])
+            operations.append(('file', full_path))
+            cursor = match.end()
+        self._append_html_operation(operations, html[cursor:])
+        if auto_enter and operations:
             operations.append(('enter',))
         return operations
 

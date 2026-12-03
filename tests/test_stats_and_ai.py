@@ -190,15 +190,15 @@ def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypa
     qapp.processEvents()
     assert calls == [('<p>您好 &lt;客户&gt;</p><p>第二行[分段]</p>', {
         'target_hwnd': 21, 'target_focus_hwnd': 22,
-        'auto_enter': False, 'split_segments': False,
+        'auto_enter': False, 'normalize_legacy_breaks': False,
     })]
 
 
-def test_ai_paste_disables_segment_enters():
+def test_ai_paste_keeps_legacy_marker_as_literal_text():
     from widgets.paste_controller import PasteControllerMixin
 
     operations = PasteControllerMixin()._build_paste_operations(
-        '<p>第一段[分段]第二段</p>', split_segments=False,
+        '<p>第一段[分段]第二段</p>', normalize_legacy_breaks=False,
     )
     assert [(operation[0], operation[-1]) for operation in operations] == [
         ('html', '第一段[分段]第二段'),

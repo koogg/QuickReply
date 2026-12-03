@@ -323,9 +323,9 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.tray_icon = QSystemTrayIcon(self.windowIcon(), self)
         self.tray_icon.setToolTip(APP_WINDOW_TITLE)
         tray_menu = QMenu(self)
-        show_action = QAction('显示窗口', self)
-        show_action.triggered.connect(self.show_and_raise)
-        tray_menu.addAction(show_action)
+        self.window_toggle_action = tray_menu.addAction('显示窗口')
+        self.window_toggle_action.triggered.connect(self._toggle_main_window)
+        tray_menu.aboutToShow.connect(self._update_tray_window_action)
         self.dock_toggle_action = tray_menu.addAction('启用吸附')
         self.dock_toggle_action.triggered.connect(self._toggle_dock)
         about_action = QAction(f'关于{APP_NAME}', self)
@@ -346,6 +346,18 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _main_window_is_shown(self):
+        return self.isVisible() and not self.isMinimized()
+
+    def _update_tray_window_action(self):
+        self.window_toggle_action.setText('隐藏窗口' if self._main_window_is_shown() else '显示窗口')
+
+    def _toggle_main_window(self):
+        if self._main_window_is_shown():
+            self.close()
+        else:
+            self.show_and_raise()
 
     def on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:

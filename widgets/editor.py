@@ -14,10 +14,10 @@ from widgets.app_ui import toolbar_icon
 from widgets.entry_actions import add_color_choices
 from config import (
     MEDIA_BASE_DIR, MEDIA_IMAGES_SUBDIR, MEDIA_FILES_SUBDIR,
-    EDITOR_IMAGE_MAX_WIDTH, SEGMENT_SPLIT_MARKER
+    EDITOR_IMAGE_MAX_WIDTH,
 )
 from services.media_paths import resolve_media_path, to_media_relative_path
-from utils import logger
+from utils import logger, normalize_legacy_reply_breaks
 
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.ico', '.tiff', '.tif'}
@@ -80,11 +80,6 @@ class RichHuashuEditDialog(QDialog):
         self.insert_file_btn = QPushButton(toolbar_icon('attachment'), '插入文件')
         self.insert_file_btn.clicked.connect(lambda: self.insert_file_action())
         toolbar_layout.addWidget(self.insert_file_btn)
-
-        self.insert_split_btn = QPushButton('插入分段符')
-        self.insert_split_btn.setToolTip('发送时在此处按回车分段连续发出')
-        self.insert_split_btn.clicked.connect(self.insert_segment_marker)
-        toolbar_layout.addWidget(self.insert_split_btn)
 
         toolbar_layout.addStretch()
         layout.addLayout(toolbar_layout)
@@ -189,7 +184,7 @@ class RichHuashuEditDialog(QDialog):
                 abs_path = full_path.replace('\\', '/')
                 return f'{attr}="{escape(abs_path)}"'
             return m.group(0)
-        html = pattern.sub(repl, html_str)
+        html = pattern.sub(repl, normalize_legacy_reply_breaks(html_str))
 
         # 给 img 标签补上显示宽度：保存时已剔除 width，编辑器加载时重新加上，
         # 既能在编辑器里保持紧凑视图，也不会被保存到话术内容里。
@@ -232,11 +227,6 @@ class RichHuashuEditDialog(QDialog):
             cursor.insertHtml(f'<a href="{escape(rel_path)}">{escape(filename)}</a>')
             self.content_edit.setTextCursor(cursor)
             self.content_edit.setCurrentCharFormat(original_format)
-
-    def insert_segment_marker(self):
-        cursor = self.content_edit.textCursor()
-        cursor.insertText(SEGMENT_SPLIT_MARKER)
-        self.content_edit.setTextCursor(cursor)
 
     def insert_file_action(self, file_path=None):
         if file_path is None:

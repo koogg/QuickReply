@@ -4,6 +4,7 @@ from functools import lru_cache
 import sys
 import os
 import logging
+import re
 
 from PyQt6.QtCore import Qt, QPoint, QRect
 from PyQt6.QtGui import QIcon, QPainter, QColor, QBrush, QPen, QPolygon, QPixmap, QTextDocumentFragment
@@ -93,8 +94,22 @@ def extract_preview(html_content, max_len=None):
     return plain if max_len is None else truncate_preview(plain, max_len)
 
 
+_HTML_TAG_ATTRIBUTES = r"""(?:[^"'<>]|"[^"]*"|'[^']*')*"""
+_LEGACY_REPLY_MARKER = re.compile(
+    rf"<!--.*?-->|<a\b{_HTML_TAG_ATTRIBUTES}>.*?</a\s*>|<{_HTML_TAG_ATTRIBUTES}>|(\[分段\])",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def normalize_legacy_reply_breaks(html):
+    """将旧话术正文中的分段标记转换为换行，保留标签属性和链接。"""
+    if '[分段]' not in html:
+        return html
+    return _LEGACY_REPLY_MARKER.sub(lambda match: '<br />' if match[1] else match[0], html)
+
+
 def _plain_text(html_content):
-    text = QTextDocumentFragment.fromHtml(html_content).toPlainText()
+    text = QTextDocumentFragment.fromHtml(normalize_legacy_reply_breaks(html_content)).toPlainText()
     return text.replace('\n', ' ').replace('\r', '')
 
 
