@@ -1,4 +1,7 @@
-"""话术快捷栏顺序与批量排序。"""
+"""话术快捷栏顺序与批量整理。"""
+
+from copy import deepcopy
+from uuid import uuid4
 
 
 def ordered_shortcuts(data, groups):
@@ -61,3 +64,39 @@ def move_selected_rows(entries, indices, offset):
         target = index + offset
         reordered[index], reordered[target] = reordered[target], reordered[index]
     return reordered, [index + offset for index in position]
+
+
+def transfer_entries(data, group_order, positions, target, *, copy_entries):
+    """按分组和组内原顺序追加到目标，返回待保存的数据和新增位置。"""
+    if target not in data:
+        raise ValueError('目标分组不存在')
+    for group, indices in positions.items():
+        if group not in data or group not in group_order or any(
+            type(index) is not int or not 0 <= index < len(data[group]) for index in indices
+        ):
+            raise ValueError('所选话术已变化，请重新选择')
+
+    updated = dict(data)
+    appended = []
+    for group in group_order:
+        indices = positions.get(group)
+        if not indices or (group == target and not copy_entries):
+            continue
+        entries = data[group]
+        selected = [entries[index] for index in sorted(indices)]
+        if copy_entries:
+            for original in selected:
+                entry = deepcopy(original)
+                for key in ('_pinyin', 'use_count', 'last_used_at', 'shortcut_order', 'hotkey'):
+                    entry.pop(key, None)
+                entry['id'] = uuid4().hex
+                appended.append(entry)
+        else:
+            appended.extend(selected)
+            updated[group] = [entry for index, entry in enumerate(entries) if index not in indices]
+
+    if not appended:
+        return None
+    start = len(data[target])
+    updated[target] = [*data[target], *appended]
+    return updated, set(range(start, start + len(appended)))

@@ -17,6 +17,30 @@ from utils import iter_matching_entries, split_search_terms
 from services.window_activation import get_focused_window
 
 
+class _ScopeLabel(QLabel):
+    def set_scope(self, scope):
+        self.setToolTip(scope)
+        self._fit_text()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fit_text()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
+
+    def _fit_text(self):
+        scope = self.toolTip()
+        metrics = self.fontMetrics()
+        if not self.isVisible():
+            self.setText(scope)
+            return
+        if metrics.horizontalAdvance(scope) > self.width():
+            scope = scope.rsplit('/', 1)[-1]
+        self.setText(metrics.elidedText(scope, Qt.TextElideMode.ElideRight, self.width()))
+
+
 class QuickSelectPopup(QWidget):
     ENTRY_GROUP_ROLE = Qt.ItemDataRole.UserRole + 1
 
@@ -33,6 +57,11 @@ class QuickSelectPopup(QWidget):
         self._init_ui()
         self._load_data()
 
+    def refresh_theme_icons(self):
+        icon = toolbar_icon('quick')
+        self.setWindowIcon(icon)
+        self.search_action.setIcon(icon)
+
     def _init_ui(self):
         main_layout = QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
@@ -41,7 +70,7 @@ class QuickSelectPopup(QWidget):
         search_layout = QHBoxLayout()
         search_layout.setContentsMargins(6, 6, 6, 4)
         self.search_edit = QLineEdit()
-        self.search_edit.addAction(toolbar_icon('quick'), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_action = self.search_edit.addAction(toolbar_icon('quick'), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._on_search)
@@ -87,7 +116,7 @@ class QuickSelectPopup(QWidget):
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list, numbered=True))
         self.entry_list.itemClicked.connect(self._send_entry)
         header = QHBoxLayout()
-        self.scope_label = QLabel()
+        self.scope_label = _ScopeLabel()
         self.scope_label.setTextFormat(Qt.TextFormat.PlainText)
         self.scope_label.setMinimumWidth(0)
         self.scope_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -152,8 +181,7 @@ class QuickSelectPopup(QWidget):
             scope = '常用话术 · 搜索结果' if filter_text else '常用话术'
         else:
             scope = '全部分组 · 搜索结果' if filter_text else (self._current_group() or '全部分组')
-        self.scope_label.setText(scope)
-        self.scope_label.setToolTip(scope)
+        self.scope_label.set_scope(scope)
         show_group = bool(filter_text or favorites_only)
         terms = split_search_terms(filter_text)
         matches = iter_matching_entries(self.parent_app.data, groups, filter_text,

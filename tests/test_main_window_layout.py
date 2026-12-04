@@ -64,11 +64,13 @@ def test_main_entry_list_keeps_group_and_cross_group_search_behavior(qapp):
     window.refresh_group_list()
     window.group_list.setCurrentRow(0)
 
+    assert window.scope_label.text() == '售前 · 1 条'
     assert window.entry_list.count() == 1
     assert window.entry_list.item(0).text() == '产品价格  #报价'
 
     window.refresh_entry_list('退款')
     assert window.entry_list.count() == 1
+    assert window.scope_label.text() == '全部分组 · 找到 1 条'
     result = window.entry_list.item(0)
     assert result.data(window.ENTRY_GROUP_ROLE) == '售后'
     assert result.text() == '[售后] 退款进度  #退款'
@@ -169,6 +171,7 @@ def test_drop_preserves_visible_order_and_failure_keeps_original(qapp, monkeypat
                             accept=lambda: decisions.append(True), ignore=lambda: decisions.append(False))
     outcomes = iter([False, True])
     monkeypatch.setattr(window, '_save_document', lambda *args: next(outcomes))
+    monkeypatch.setattr(window, '_create_pre_action_snapshot', lambda: 'snapshot.json')
     window._group_drop_event(event)
     assert window.data is original
     assert len(window.entry_list.selectedItems()) == 3
@@ -177,6 +180,49 @@ def test_drop_preserves_visible_order_and_failure_keeps_original(qapp, monkeypat
     assert [e['html_content'] for e in window.data['C']] == ['条目1', '条目3', '条目4']
     assert [e['html_content'] for e in window.data['A']] == ['条目2']
     assert window.data['B'] == []
+
+
+def test_search_menu_locates_exact_entry_and_can_edit_it(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtWidgets import QMenu
+
+    window = LayoutOnlyWindow()
+    target = '售后/退款'
+    window.group_order = ['售前', '售后', target]
+    window.data = {
+        '售前': [{'title': '退款指南'}], '售后': [],
+        target: [*({'title': f'无关话术{row}'} for row in range(40)), {'title': '退款指南', 'pinned': True}],
+    }
+    window.refresh_group_list()
+    window.show()
+    window.search_edit.setText('退款')
+    window.favorite_filter_btn.setChecked(True)
+    window.entry_list.setCurrentRow(0)
+    qapp.processEvents()
+
+    def locate(menu, _pos):
+        action = next(action for action in menu.actions() if action.text() == '定位到原分组')
+        assert action.isEnabled()
+        action.trigger()
+
+    monkeypatch.setattr(QMenu, 'exec', locate)
+    window._entry_actions_menu(QPoint())
+    assert window.get_current_group() == target
+    assert not window.search_edit.text() and not window.favorite_filter_btn.isChecked()
+    assert window.entry_list.currentRow() == 40
+    assert window._selected_entry_positions() == {target: {40}}
+    assert window.entry_list.visualItemRect(window.entry_list.currentItem()).intersects(window.entry_list.viewport().rect())
+
+    edited = []
+    monkeypatch.setattr(window, '_edit_group_entry', lambda group, row: edited.append((group, row)))
+
+    def edit(menu, _pos):
+        next(action for action in menu.actions() if action.text() == '编辑话术…').trigger()
+
+    monkeypatch.setattr(QMenu, 'exec', edit)
+    window._entry_actions_menu(QPoint())
+    assert edited == [(target, 40)]
+    window.deleteLater()
 
 
 def test_dock_search_stops_at_display_limit(qapp, monkeypatch):
@@ -222,13 +268,69 @@ def test_theme_reaches_main_list_and_dialog_controls(qapp):
         assert palette.color(QPalette.ColorRole.HighlightedText).name() == INK
 
 
+def test_color_themes_apply_to_open_windows_and_round_trip_settings(qapp, tmp_path):
+    from PyQt6.QtGui import QPalette
+    from services.data_store import atomic_write_json, build_document, load_json_document
+    from widgets.app_ui import toolbar_icon
+    from widgets.quick_select import QuickSelectPopup
+    from widgets.search_widget import FloatingSearchWidget
+    from widgets.settings_dialog import SettingsDialog
+    from widgets.theme import THEMES, apply_theme, current_theme_name
+
+    window = LayoutOnlyWindow()
+    window.data, window.group_order = {'演示': [{'title': '话术'}]}, ['演示']
+    window.settings = {'list_font_size': 11}
+    window.quick_popup = QuickSelectPopup(window)
+    window.floating_search = FloatingSearchWidget(window)
+    settings = SettingsDialog({}, window)
+    old_icon = window.floating_search.search_action.icon().cacheKey()
+    path = tmp_path / 'theme.json'
+
+    try:
+        combo = settings.theme_combo
+        assert [combo.itemData(row) for row in range(combo.count())] == [
+            'light', 'dark', 'lavender', 'teal', 'amber',
+        ]
+        assert all(not combo.itemIcon(row).isNull() for row in range(combo.count()))
+        for key in ('dark', 'light', 'lavender', 'teal', 'amber'):
+            combo.setCurrentIndex(combo.findData(key))
+            atomic_write_json(path, build_document(window.data, window.group_order, settings.get_settings()))
+            window.settings['theme'] = load_json_document(path)['settings']['theme']
+            window._apply_appearance()
+            qapp.processEvents()
+            assert current_theme_name() == key
+            colors = THEMES[key]
+            for view in (window, window.quick_popup, window.floating_search, settings):
+                view.ensurePolished()
+                assert view.palette().window().color().name() == colors['CANVAS'], type(view).__name__
+            for control in (window.entry_list, window.quick_popup.entry_list, window.floating_search.result_list):
+                control.ensurePolished()
+                assert control.palette().color(QPalette.ColorRole.Highlight).name() == colors['SELECTED']
+            assert window.quick_popup.search_action.icon().cacheKey() == toolbar_icon('quick').cacheKey()
+            assert window.floating_search.search_action.icon().cacheKey() == toolbar_icon('search').cacheKey()
+            assert window.floating_search.search_action.icon().cacheKey() != old_icon
+            old_icon = window.floating_search.search_action.icon().cacheKey()
+            assert 'font-size: 11pt;' in qapp.styleSheet()
+
+        assert SettingsDialog({'theme': 'unknown'}, window).theme_combo.currentData() == 'light'
+        assert SettingsDialog({'theme': 'amber'}, window).theme_combo.currentData() == 'amber'
+        window.settings['theme'] = 'unknown'
+        window._apply_appearance()
+        assert current_theme_name() == 'light'
+    finally:
+        window.quick_popup.deleteLater()
+        window.floating_search.deleteLater()
+        window.deleteLater()
+        apply_theme(qapp, 'light')
+
+
 def test_native_dialog_caption_matches_title_bar(qapp, monkeypatch):
     import ctypes
     import sys
     import pytest
     from PyQt6.QtGui import QColor
     from PyQt6.QtWidgets import QInputDialog
-    from widgets.theme import TINT, INK
+    from widgets.theme import THEMES, apply_theme
 
     if (sys.platform != 'win32' or sys.getwindowsversion().build < 22000
             or qapp.platformName() != 'windows'):
@@ -240,17 +342,23 @@ def test_native_dialog_caption_matches_title_bar(qapp, monkeypatch):
         result = set_attribute(hwnd, attribute, pointer, size)
         value = ctypes.cast(pointer, ctypes.POINTER(ctypes.c_uint32)).contents.value
         color = QColor(value & 255, (value >> 8) & 255, (value >> 16) & 255)
-        calls.append((attribute, color.name(), result))
+        calls.append((attribute, value if attribute == 20 else color.name(), result))
         return result
 
     monkeypatch.setattr(ctypes.windll.dwmapi, 'DwmSetWindowAttribute', record)
-    dialog = QInputDialog()
     try:
-        dialog.show()
-        qapp.processEvents()
-        assert calls == [(35, TINT, 0), (36, INK, 0)]
+        for key in ('light', 'dark', 'teal'):
+            apply_theme(qapp, key)
+            dialog = QInputDialog()
+            dialog.show()
+            qapp.processEvents()
+            colors = THEMES[key]
+            dark_mode = [(20, 1, 0)] if key == 'dark' else []
+            assert calls == [*dark_mode, (35, colors['TINT'], 0), (36, colors['INK'], 0)]
+            dialog.close()
+            calls.clear()
     finally:
-        dialog.close()
+        apply_theme(qapp, 'light')
 
 
 def test_home_toolbar_icons_and_window_identity(qapp):

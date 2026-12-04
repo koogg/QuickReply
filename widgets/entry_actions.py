@@ -4,7 +4,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
-    QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
+    QHBoxLayout, QLayout, QLineEdit, QListWidget, QListWidgetItem, QPushButton, QScrollArea,
     QVBoxLayout, QWidget,
 )
 
@@ -104,10 +104,12 @@ class ShortcutBar(QScrollArea):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         content = QWidget()
         self.row = QHBoxLayout(content)
+        self.row.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.row.setContentsMargins(4, 2, 4, 2)
         self.row.setSpacing(4)
         self.row.addStretch()
         self.setWidget(content)
+        self.horizontalScrollBar().rangeChanged.connect(self._fit_height)
         self.hide()
 
     def refresh(self, data, groups):
@@ -120,11 +122,20 @@ class ShortcutBar(QScrollArea):
             title = get_entry_preview(entry, 60) or '未命名话术'
             label = truncate_preview(title, 9)
             button = QPushButton(label.replace('&', '&&'))
+            button.setObjectName('shortcutButton')
             button.setToolTip(f'{escape(group)}<br>{escape(title)}')
             button.setAccessibleName(title)
             button.clicked.connect(lambda _, g=group, i=index: self._send_entry(g, i))
             self.row.insertWidget(self.row.count() - 1, button)
-        if shortcuts:
-            height = self.row.itemAt(0).widget().sizeHint().height()
-            self.setFixedHeight(height + 4 + self.horizontalScrollBar().sizeHint().height())
+            button.show()
+        self._fit_height()
         self.setVisible(bool(shortcuts))
+
+    def _fit_height(self):
+        bar = self.horizontalScrollBar()
+        if self.row.count() > 1:
+            margins = self.row.contentsMargins()
+            height = self.row.itemAt(0).widget().sizeHint().height() + margins.top() + margins.bottom()
+            if bar.maximum() > 0:
+                height += bar.sizeHint().height()
+            self.setFixedHeight(height)

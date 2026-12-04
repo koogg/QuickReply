@@ -135,6 +135,41 @@ def test_deleting_deep_branch_requires_a_snapshot(qapp, tmp_path, monkeypatch):
     window.deleteLater()
 
 
+def test_data_management_sections_route_to_existing_actions(qapp, monkeypatch):
+    from unittest.mock import Mock
+    from PyQt6.QtWidgets import QCheckBox, QDialog, QGroupBox, QPushButton
+    from widgets.settings_dialog import SettingsDialog
+
+    actions = Mock()
+    settings = SettingsDialog({}, parent_app=actions)
+    def inspect(dialog):
+        sections = dialog.findChildren(QGroupBox)
+        assert [box.title() for box in sections] == ['ZIP（含图片和附件）', 'JSON（不含图片和附件）', '恢复与清理']
+        include_settings = dialog.findChild(QCheckBox)
+        assert not include_settings.isChecked()
+        for section in sections:
+            for button in section.findChildren(QPushButton):
+                button.click()
+        assert [call[0] for call in actions.mock_calls] == [
+            'export_zip_data', 'import_zip_data', 'export_data', 'import_data',
+            'open_backup_restore_dialog', '_clean_unused_files', 'open_trash_dialog',
+        ]
+        transfers = ('export_zip_data', 'import_zip_data', 'export_data', 'import_data')
+        for name in transfers:
+            getattr(actions, name).assert_called_once_with(include_settings=False)
+        actions.open_backup_restore_dialog.assert_called_once_with(dialog)
+        actions.open_trash_dialog.assert_called_once_with(dialog)
+        include_settings.setChecked(True)
+        for section in sections[:2]:
+            for button in section.findChildren(QPushButton):
+                button.click()
+        for name in transfers:
+            getattr(actions, name).assert_called_with(include_settings=True)
+    monkeypatch.setattr(QDialog, 'exec', inspect)
+    settings._open_data_management()
+    settings.deleteLater()
+
+
 def test_dark_and_light_theme_switching(qapp):
     try:
         apply_theme(qapp, 'dark', font_size=11)

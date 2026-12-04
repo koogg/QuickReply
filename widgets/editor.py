@@ -77,14 +77,16 @@ class RichHuashuEditDialog(QDialog):
         layout.addLayout(meta_layout)
 
         toolbar_layout = QHBoxLayout()
-        self.insert_file_btn = QPushButton(toolbar_icon('attachment'), '插入文件')
+        toolbar_layout.addWidget(QLabel('正文'))
+        toolbar_layout.addStretch()
+        self.insert_file_btn = QPushButton(toolbar_icon('attachment'), '插入图片或文件')
         self.insert_file_btn.clicked.connect(lambda: self.insert_file_action())
         toolbar_layout.addWidget(self.insert_file_btn)
 
-        toolbar_layout.addStretch()
         layout.addLayout(toolbar_layout)
 
         self.content_edit = CustomTextEdit(self)
+        self.content_edit.setPlaceholderText('输入回复内容，或将图片、文件拖到这里')
         self.content_edit.setAcceptRichText(True)
         self.content_edit.cursorPositionChanged.connect(self._leave_attachment_link)
         if html_content:
@@ -103,13 +105,12 @@ class RichHuashuEditDialog(QDialog):
         layout.addLayout(tags_row)
 
         button_box = QDialogButtonBox()
-        save_btn = button_box.addButton('保存', QDialogButtonBox.ButtonRole.AcceptRole)
-        cancel_btn = button_box.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
+        button_box.addButton('保存', QDialogButtonBox.ButtonRole.AcceptRole)
+        button_box.addButton('取消', QDialogButtonBox.ButtonRole.RejectRole)
         button_box.accepted.connect(self.accept_dialog)
         button_box.rejected.connect(self.reject)
         layout.addWidget(button_box)
 
-        self.setLayout(layout)
         self.setSizeGripEnabled(True)
         self._ensure_media_dirs_exist()
 

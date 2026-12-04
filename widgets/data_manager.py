@@ -200,21 +200,23 @@ class DataManagerMixin:
 
     # ---- 导入 / 导出 --------------------------------------------------
 
-    def export_data(self):
+    def _export_document(self, include_settings):
+        settings = strip_credentials(self.settings) if include_settings else {}
+        return build_document(self.data, self.group_order, settings)
+
+    def export_data(self, *, include_settings=False):
         path, _ = QFileDialog.getSaveFileName(
             self, '导出数据', '', 'JSON文件 (*.json)')
         if path:
             try:
-                document = build_document(
-                    self.data, self.group_order,
-                    strip_credentials(self.settings),
-                )
+                document = self._export_document(include_settings)
                 atomic_write_json(path, document)
-                QMessageBox.information(self, '导出成功', f'数据已导出到 {path}')
+                scope = '话术和设置' if include_settings else '话术'
+                QMessageBox.information(self, '导出成功', f'{scope}已导出到 {path}')
             except Exception as e:
                 QMessageBox.warning(self, '导出失败', str(e))
 
-    def import_data(self):
+    def import_data(self, *, include_settings=False):
         path, _ = QFileDialog.getOpenFileName(
             self, '导入数据', '', 'JSON文件 (*.json)')
         if path:
@@ -246,7 +248,8 @@ class DataManagerMixin:
                     imported_order,
                     conflict_strategy,
                 )
-                self.settings = _merge_imported_settings(self.settings, obj['settings'])
+                if include_settings:
+                    self.settings = _merge_imported_settings(self.settings, obj['settings'])
                 self._data_write_blocked = False
                 if not self.save_data():
                     self.data = previous_data
@@ -268,35 +271,33 @@ class DataManagerMixin:
                     )
                 else:
                     detail = f'已新增 {new_group_count} 个分组。'
-                QMessageBox.information(
-                    self, '导入成功', f'数据已导入。{detail}'
-                )
+                summary = '数据已导入。' if include_settings else '话术已导入，本机设置已保留。'
+                QMessageBox.information(self, '导入成功', summary + detail)
             except Exception as e:
                 QMessageBox.warning(self, '导入失败', str(e))
 
-    def export_zip_data(self):
-        default_name = f'QuickReply_backup_{datetime.now().strftime("%Y%m%d_%H%M%S")}.zip'
+    def export_zip_data(self, *, include_settings=False):
+        prefix = 'QuickReply_backup' if include_settings else 'QuickReply_replies'
+        default_name = f'{prefix}_{datetime.now().strftime("%Y%m%d_%H%M%S")}.zip'
         path, _ = QFileDialog.getSaveFileName(
-            self, '导出完整备份包', default_name, 'ZIP 备份包 (*.zip)'
+            self, '导出 ZIP', default_name, 'ZIP 文件 (*.zip)'
         )
         if not path:
             return
         try:
-            document = build_document(
-                self.data, self.group_order,
-                self.settings,
-            )
+            document = self._export_document(include_settings)
             media_count = export_backup_zip(path, document, MEDIA_BASE_DIR)
+            scope = '话术和设置' if include_settings else '话术'
             QMessageBox.information(
                 self, '导出成功',
-                f'完整备份包已导出到 {path}\n共打包 {media_count} 个关联附件。',
+                f'{scope}已导出到 {path}\n共打包 {media_count} 个关联附件。',
             )
         except Exception as e:
             QMessageBox.warning(self, '导出失败', str(e))
 
-    def import_zip_data(self):
+    def import_zip_data(self, *, include_settings=False):
         path, _ = QFileDialog.getOpenFileName(
-            self, '导入完整备份包', '', 'ZIP 备份包 (*.zip)'
+            self, '导入 ZIP', '', 'ZIP 文件 (*.zip)'
         )
         if not path:
             return
@@ -320,7 +321,8 @@ class DataManagerMixin:
             )
             self.data = merged_data
             self.group_order = merged_order
-            self.settings = _merge_imported_settings(self.settings, imported_settings)
+            if include_settings:
+                self.settings = _merge_imported_settings(self.settings, imported_settings)
             self._data_write_blocked = False
             if not self.save_data():
                 self.data = previous_data
@@ -330,10 +332,8 @@ class DataManagerMixin:
                 return
             self.refresh_group_list()
             self.refresh_entry_list()
-            QMessageBox.information(
-                self, '导入成功',
-                f'备份包导入完成，共还原/复制 {copied} 个媒体文件。',
-            )
+            summary = '数据已导入。' if include_settings else '话术已导入，本机设置已保留。'
+            QMessageBox.information(self, '导入成功', f'{summary}共还原/复制 {copied} 个媒体文件。')
         except Exception as e:
             QMessageBox.warning(self, '导入失败', str(e))
 

@@ -159,7 +159,7 @@ def test_resize_drag_persists_both_dimensions_and_rolls_back_on_failure(qapp, mo
     window.deleteLater()
 
 
-def test_right_dock_renders_tag_badge_using_entry_mark_color(qapp, monkeypatch):
+def test_right_dock_draws_entry_mark_color_around_tag_text(qapp, monkeypatch):
     from widgets.entry_delegate import EntryDelegate
     from widgets.search_widget import FloatingSearchWidget
 
@@ -171,13 +171,111 @@ def test_right_dock_renders_tag_badge_using_entry_mark_color(qapp, monkeypatch):
     dock = FloatingSearchWidget(window)
     dock.show()
     item = dock.result_list.item(0)
-    assert item.data(EntryDelegate.TAGS) == ['库存', '售前']
+    assert tuple(item.data(EntryDelegate.MARK_LABEL)) == ('库存', ' +1')
+    assert item.data(EntryDelegate.BODY_PREVIEW)
     assert item.data(EntryDelegate.DETAILS) == '演示'
     assert '库存、售前' in item.toolTip()
-    image = dock.result_list.grab().toImage()
-    rect = dock.result_list.visualItemRect(item)
-    assert sum(image.pixelColor(x, y).name() == '#2e7d32'
-               for x in range(25, 110) for y in range(rect.height())) > 20
+    view = dock.result_list
+    qapp.processEvents()
+    image = view.viewport().grab().toImage()
+    image.setDevicePixelRatio(1)
+    image = image.scaled(view.viewport().size())
+    rect = view.visualItemRect(item)
+    mid = rect.center().y()
+    assert image.pixelColor(3, mid).name() != '#2e7d32'
+    assert any(image.pixelColor(x, y).name() == '#2e7d32' for x in range(25, min(110, rect.right()))
+               for y in range(rect.top(), mid))
+    window.data['演示'][0].update(title='标题', html_content='开头' * 30 + '命中')
+    dock.pending_search_text = '命中'
+    dock._refresh_result_list()
+    hit = view.item(0)
+    assert '命中' in hit.data(EntryDelegate.DETAILS)
+    assert tuple(hit.data(EntryDelegate.MARK_LABEL)) == ('库存', ' +1')
+    assert '库存、售前' in hit.toolTip()
+    dock.pending_search_text = '售前'
+    dock._refresh_result_list()
+    assert tuple(view.item(0).data(EntryDelegate.MARK_LABEL)) == ('售前', ' +1')
+    dock.stop_dock()
+    dock.deleteLater()
+    window.deleteLater()
+
+
+def test_right_dock_row_fills_input_and_hover_button_sends_exact_row(qapp, monkeypatch):
+    from PyQt6.QtCore import QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    from widgets.search_widget import FloatingSearchWidget
+
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    window = DockTestWindow()
+    window.settings.update(dock_position='右侧', send_mode='paste_and_enter', dock_width=210, dock_height=270)
+    window.data['演示'].append({'html_content': '第二条话术', 'tags': ['长标签' * 30]})
+    window.data['演示'].extend({'html_content': '长正文' * 50} for _ in range(24))
+    calls = []
+    usage = []
+    monkeypatch.setattr(window, '_do_paste_text', lambda html, **kwargs: calls.append((html, kwargs)))
+    monkeypatch.setattr(window, 'record_entry_usage', lambda group, idx: usage.append((group, idx)))
+    dock = FloatingSearchWidget(window)
+    dock.show()
+    dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd = 100, 200
+    view = dock.result_list
+    button = dock.direct_send_button
+    viewport = view.viewport()
+    qapp.processEvents()
+    assert view.verticalScrollBar().isVisible()
+    assert not view.horizontalScrollBar().isVisible()
+    assert view.horizontalScrollBar().maximum() == 0
+
+    def hover(row):
+        pos = row.center()
+        event = QMouseEvent(QEvent.Type.MouseMove, QPointF(pos), QPointF(viewport.mapToGlobal(pos)),
+                            Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+        qapp.sendEvent(viewport, event)
+
+    view.setCurrentRow(0)
+    second_row = view.visualItemRect(view.item(1))
+    hover(second_row)
+    assert button.isVisible() and second_row.contains(button.geometry())
+    assert second_row.width() == viewport.width()
+    assert button.geometry().right() == viewport.rect().right() - 4
+    assert view.currentRow() == 0
+    QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    assert calls == [('第二条话术', {'target_hwnd': 100, 'target_focus_hwnd': 200, 'auto_enter': True})]
+    assert usage == [('演示', 1)]
+
+    first_row = view.visualItemRect(view.item(0))
+    hover(first_row)
+    QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=first_row.center())
+    assert calls[-1] == ('测试话术', {'target_hwnd': 100, 'target_focus_hwnd': 200, 'auto_enter': False})
+    assert usage[-1] == ('演示', 0) and len(usage) == 2
+    QTest.keyClick(view, Qt.Key.Key_Return)
+    QTest.keyClick(view, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(view, Qt.Key.Key_2)
+    assert [(html, opts['auto_enter']) for html, opts in calls[2:]] == [
+        ('测试话术', False), ('测试话术', True), ('第二条话术', False),
+    ]
+
+    window.settings['dock_width'] = 150
+    dock.set_orientation('右侧')
+    qapp.processEvents()
+    view.scrollToBottom()
+    last_row = view.visualItemRect(view.item(view.count() - 1))
+    assert view.horizontalScrollBar().maximum() == 0 and last_row.width() == viewport.width()
+    hover(last_row)
+    assert button.isVisible() and button.geometry().right() == viewport.rect().right() - 4
+    view.scrollToTop()
+    assert button.isHidden()
+    second_row = view.visualItemRect(view.item(1))
+    first_row = view.visualItemRect(view.item(0))
+    hover(second_row)
+    assert button.isVisible()
+    qapp.sendEvent(viewport, QEvent(QEvent.Type.Leave))
+    assert button.isHidden()
+    hover(first_row)
+    assert button.isVisible()
+    dock.pending_search_text = '无匹配'
+    dock._refresh_result_list()
+    assert button.isHidden() and not dock.result_hint.isVisible()
     dock.stop_dock()
     dock.deleteLater()
     window.deleteLater()

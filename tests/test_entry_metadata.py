@@ -115,7 +115,10 @@ def test_favorite_filter_sorts_pinned_and_used_entries_and_records_usage(qapp, t
     assert window.entry_list.item(0).data(EntryDelegate.PREVIEW) == '置顶话术'
     assert window.entry_list.item(0).data(EntryDelegate.PINNED) is True
     assert window.entry_list.item(0).data(EntryDelegate.COLOR) == '#c62828'
+    assert tuple(window.entry_list.item(0).data(EntryDelegate.MARK_LABEL)) == ('置顶话术', '')
+    assert window.entry_list.item(0).data(EntryDelegate.BODY_PREVIEW) == 'C'
     assert window.entry_list.item(1).data(EntryDelegate.PREVIEW) == '高频话术'
+    assert window.entry_list.item(1).data(EntryDelegate.MARK_LABEL) is None
 
     window.record_entry_usage('售前', 0)
     assert window.data['售前'][0]['use_count'] == 1
@@ -134,6 +137,94 @@ def test_move_selected_rows_keeps_relative_order_and_rejects_boundaries():
     assert entries == ['a', 'b', 'c', 'd', 'e']
     for positions, offset in (([0, 2], -1), ([2, 4], 1), ([5], -1), ([], 1), ([2], 0)):
         assert move_selected_rows(entries, positions, offset) is None
+
+
+def test_transfer_entries_keeps_target_items_and_rejects_stale_selection():
+    from services.entry_management import transfer_entries
+
+    data = {'甲': [{'title': '移动'}], '乙': [{'title': '保留'}]}
+    order = list(data)
+    assert transfer_entries(data, order, {'乙': {0}}, '乙', copy_entries=False) is None
+    updated, selected = transfer_entries(data, order, {'乙': {0}, '甲': {0}}, '乙', copy_entries=False)
+    assert selected == {1}
+    assert updated == {'甲': [], '乙': [data['乙'][0], data['甲'][0]]}
+    assert data['甲'] == [{'title': '移动'}]
+    with pytest.raises(ValueError, match='目标分组不存在'):
+        transfer_entries(data, order, {'甲': {0}}, '丙', copy_entries=False)
+    with pytest.raises(ValueError, match='所选话术已变化'):
+        transfer_entries(data, order, {'甲': {0, 1}}, '乙', copy_entries=True)
+
+
+def test_search_menu_moves_and_copies_entries_after_atomic_save(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtWidgets import QInputDialog, QMenu, QMessageBox
+    from services.data_store import load_json_document
+
+    monkeypatch.chdir(tmp_path)
+    window = MetadataTestWindow()
+    target = '售后/归档'
+    marked = {
+        'id': 'original', 'title': '测试甲', 'tags': ['库存'], 'color': '#2e7d32', 'pinned': True,
+        'html_content': '<img src="media_files/sample.png">', 'use_count': 2,
+        'last_used_at': '2026-12-02T10:00:00', 'shortcut_order': 0, 'hotkey': 'F1',
+    }
+    original = {'甲': [marked], '乙': [{'title': '测试乙'}], target: [{'title': '已有话术'}]}
+    assert window._commit_groups(original, list(original))
+    saved_original = load_json_document('Date.json')['data']
+    window.refresh_group_list('甲')
+    window.search_edit.setText('测试')
+    for row in range(window.entry_list.count()):
+        window.entry_list.item(row).setSelected(True)
+
+    def move(menu, _pos):
+        action = next(action for action in menu.actions() if action.text() == '移动到分组…')
+        assert action.isEnabled()
+        action.trigger()
+
+    def choose(parent, title, label, groups, default, editable):
+        assert target in groups and not editable
+        assert '2 条话术' in label
+        return target, True
+
+    monkeypatch.setattr(QMenu, 'exec', move)
+    monkeypatch.setattr(QInputDialog, 'getItem', choose)
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_create_pre_action_snapshot', lambda: None)
+        patch.setattr(window, '_save_document', lambda *args: pytest.fail('快照失败后仍尝试保存'))
+        patch.setattr(QMessageBox, 'warning', lambda *args: None)
+        window._entry_actions_menu(QPoint())
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_save_document', lambda *args: False)
+        window._entry_actions_menu(QPoint())
+    assert window.data is original and load_json_document('Date.json')['data'] == saved_original
+    assert window.search_edit.text() == '测试'
+    assert window._selected_entry_positions() == {'甲': {0}, '乙': {0}}
+
+    window._entry_actions_menu(QPoint())
+    assert window.get_current_group() == target and not window.search_edit.text()
+    assert window._selected_entry_positions() == {target: {1, 2}}
+    assert window.data['甲'] == window.data['乙'] == []
+    assert window.data[target][1:] == [marked, {'title': '测试乙'}]
+    moved_data = load_json_document('Date.json')['data']
+    assert moved_data == {'甲': [], '乙': [], target: [*saved_original[target], *saved_original['甲'], *saved_original['乙']]}
+    snapshots = list((tmp_path / 'backup').glob('*.json'))
+    assert len(snapshots) == 2
+    assert all(load_json_document(path)['data'] == saved_original for path in snapshots)
+
+    def copy(menu, _pos):
+        next(action for action in menu.actions() if action.text() == '复制到分组…').trigger()
+
+    monkeypatch.setattr(QMenu, 'exec', copy)
+    window._entry_actions_menu(QPoint())
+    copied = window.data[target][3]
+    assert copied['id'] and copied['id'] != marked['id']
+    assert copied['tags'] is not marked['tags']
+    assert {key: value for key, value in copied.items() if key != 'id'} == {
+        key: marked[key] for key in ('title', 'tags', 'color', 'pinned', 'html_content')
+    }
+    assert window._selected_entry_positions() == {target: {3, 4}}
+    assert load_json_document('Date.json')['data'][target] == [*moved_data[target], *window.data[target][3:]]
+    window.deleteLater()
 
 
 def test_batch_edit_and_move_save_once_and_keep_selection(qapp, tmp_path, monkeypatch):
@@ -193,6 +284,40 @@ def test_batch_edit_and_move_save_once_and_keep_selection(qapp, tmp_path, monkey
         window.entry_list.item(row).setSelected(True)
     assert window._selected_entry_positions() == {'甲': {0}, '乙': {0}}
     assert not window.move_up_btn.isEnabled() and not window.move_down_btn.isEnabled()
+    window.deleteLater()
+
+
+@pytest.mark.parametrize('rows', [(0,), (0, 2)])
+def test_delete_entries_saves_without_snapshot(qapp, tmp_path, monkeypatch, rows):
+    from PyQt6.QtWidgets import QMessageBox
+    from services.data_store import load_json_document
+
+    monkeypatch.chdir(tmp_path)
+    window = MetadataTestWindow()
+    original = {'甲': [{'title': '测试甲'}, {'title': '测试保留'}], '乙': [{'title': '测试乙'}]}
+    assert window._commit_groups(original, ['甲', '乙'])
+    window.search_edit.setText('测试')
+    for row in rows:
+        window.entry_list.item(row).setSelected(True)
+
+    prompts = []
+    def confirm(parent, title, message, buttons):
+        prompts.append(message)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, 'question', confirm)
+    with monkeypatch.context() as patch:
+        patch.setattr(window, '_save_document', lambda *args: False)
+        window.del_entry_btn.click()
+        assert window.data == load_json_document('Date.json')['data'] == original
+        assert len(window.entry_list.selectedItems()) == len(rows)
+
+    window.del_entry_btn.click()
+    expected = {'甲': [{'title': '测试保留'}], '乙': [] if len(rows) == 2 else original['乙']}
+    assert window.data == load_json_document('Date.json')['data'] == expected
+    assert len(prompts) == 2 and prompts[0] == prompts[1]
+    assert ('2 条话术' if len(rows) == 2 else '该话术') in prompts[0]
+    assert not (tmp_path / 'backup').exists()
     window.deleteLater()
 
 

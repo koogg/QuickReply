@@ -509,7 +509,7 @@ def test_import_different_group_succeeds_without_conflict_prompt(
 
     manager = DummyManager()
 
-    manager.import_data()
+    manager.import_data(include_settings=True)
 
     assert manager.saved is True
     assert manager.group_order == ['现有分组', '新分组']
@@ -520,3 +520,71 @@ def test_import_different_group_succeeds_without_conflict_prompt(
     }
     assert manager.refreshed == ['groups', 'entries']
     assert '已新增 1 个分组' in messages[0][2]
+
+
+@pytest.mark.parametrize('file_format', ['json', 'zip'])
+def test_reply_migration_can_share_and_import_without_personal_settings(tmp_path, monkeypatch, file_format):
+    from services.archive_service import inspect_backup_zip
+
+    class Manager(data_manager.DataManagerMixin):
+        def refresh_group_list(self):
+            pass
+
+        def refresh_entry_list(self):
+            pass
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(data_manager.QMessageBox, 'information', lambda *args: None)
+    monkeypatch.setattr(data_manager.QMessageBox, 'warning', lambda _, title, detail: pytest.fail(f'{title}: {detail}'))
+    source_media = tmp_path / 'source_media'
+    (source_media / 'files').mkdir(parents=True)
+    (source_media / 'files' / 'guide.txt').write_bytes(b'sample attachment')
+    monkeypatch.setattr(data_manager, 'MEDIA_BASE_DIR', source_media)
+    source = Manager()
+    source.data = {'售后/物流': [{'title': '物流指引', 'html_content': '<a href="files/guide.txt">指引</a>'}]}
+    source.group_order = list(source.data)
+    source.settings = {'theme': 'amber', 'dock_position': '底部', 'ai_api_key': 'test-credential'}
+    share_path = tmp_path / f'share.{file_format}'
+    backup_path = tmp_path / f'backup.{file_format}'
+    targets = iter([share_path, backup_path])
+    monkeypatch.setattr(data_manager.QFileDialog, 'getSaveFileName', lambda *args: (str(next(targets)), ''))
+    export = source.export_data if file_format == 'json' else source.export_zip_data
+    export()
+    export(include_settings=True)
+    assert source.settings['ai_api_key'] == 'test-credential'
+
+    target_media = tmp_path / 'target_media'
+    if file_format == 'json':
+        shared = load_json_document(share_path)
+        backed_up = load_json_document(backup_path)
+    else:
+        shared, media = inspect_backup_zip(share_path, target_media)
+        backed_up, _ = inspect_backup_zip(backup_path, target_media)
+        assert set(media) == {'files/guide.txt'}
+    assert shared['settings'] == {}
+    assert shared['data'] == source.data and shared['group_order'] == source.group_order
+    assert backed_up['settings'] == {'theme': 'amber', 'dock_position': '底部'}
+
+    receiver = Manager()
+    receiver.data = {'本机话术': []}
+    receiver.group_order = list(receiver.data)
+    local = {'theme': 'dark', 'dock_position': '右侧', 'trigger_key': '<ctrl>+<f9>',
+             'ai_api_key_dpapi': 'local-credential', 'custom_preference': True}
+    receiver.settings = local.copy()
+    assert receiver.save_data()
+    monkeypatch.setattr(data_manager, 'MEDIA_BASE_DIR', target_media)
+    monkeypatch.setattr(data_manager.QFileDialog, 'getOpenFileName', lambda *args: (str(backup_path), ''))
+    load = receiver.import_data if file_format == 'json' else receiver.import_zip_data
+    load()
+    saved = load_json_document('Date.json')
+    assert receiver.settings == saved['settings'] == local
+    assert receiver.data == saved['data'] == {'本机话术': [], **source.data}
+    restored_attachment = target_media / 'files' / 'guide.txt'
+    if file_format == 'zip':
+        assert restored_attachment.read_bytes() == b'sample attachment'
+    else:
+        assert not restored_attachment.exists()
+
+    monkeypatch.setattr(receiver, '_ask_import_conflict_strategy', lambda _: IMPORT_CONFLICT_REPLACE)
+    load(include_settings=True)
+    assert receiver.settings == load_json_document('Date.json')['settings'] == {**local, 'theme': 'amber'}

@@ -89,6 +89,62 @@ def test_quick_select_searches_all_groups_and_sends_result_group(qapp):
     assert parent.paste_calls[0][0] == '<p>退款进度</p>'
 
 
+def test_scope_and_shortcut_bar_adapt_to_available_width(qapp):
+    from PyQt6.QtTest import QTest
+
+    parent = FakeParent()
+    path = '客户服务与售后跟踪/' * 4 + '进度'
+    parent.group_order = [path]
+    entries = [{'title': f'常用回复第{i}条', 'html_content': '内容', 'shortcut_order': i}
+               for i in range(12)]
+    parent.data = {path: entries[:1]}
+    popup = QuickSelectPopup(parent)
+    popup.resize(420, 320)
+    popup.show()
+    qapp.processEvents()
+    assert popup.scope_label.text() == '进度'
+    assert popup.scope_label.toolTip() == path
+    bar = popup.shortcut_bar
+    assert not bar.horizontalScrollBar().isVisible()
+    compact = bar.height()
+    parent.data[path] = entries
+    popup.refresh_shortcuts()
+    QTest.qWait(20)
+    assert bar.horizontalScrollBar().isVisible()
+    assert bar.height() > compact
+    parent.data[path] = entries[:1]
+    popup.refresh_shortcuts()
+    QTest.qWait(20)
+    assert bar.height() == compact
+    popup.close()
+
+
+def test_bottom_menu_empty_result_keeps_query_and_accepts_typing(qapp, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
+    from widgets.search_widget import FloatingSearchWidget
+
+    parent = FakeParent()
+    parent.settings = {'dock_position': '底部'}
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    dock = FloatingSearchWidget(parent)
+    dock.show()
+    dock.search_edit.setText('x')
+    dock._do_search()
+    message, = dock.results_menu.actions()
+    assert message.text() == '没有匹配的话术' and not message.isEnabled()
+    QTest.keyClick(dock.search_edit, Qt.Key.Key_Return)
+    QTest.keyClicks(dock.results_menu, 'y')
+    assert dock.search_edit.text() == 'xy' and not parent.paste_calls
+    dock.search_edit.setText('单击')
+    dock._do_search()
+    assert dock.results_menu.actions()[0].isEnabled()
+    dock.search_edit.clear()
+    assert not dock.results_menu.isVisible()
+    dock.stop_dock()
+    dock.deleteLater()
+
+
 def test_keyboard_navigation_composition_and_escape(qapp):
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QInputMethodEvent

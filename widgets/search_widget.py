@@ -63,6 +63,11 @@ class FloatingSearchWidget(QWidget):
         self.search_timer.timeout.connect(self._do_search)
         self.pending_search_text = ''
 
+    def refresh_theme_icons(self):
+        icon = toolbar_icon('search')
+        self.setWindowIcon(icon)
+        self.search_action.setIcon(icon)
+
     def init_ui(self):
 
         self.main_layout = QVBoxLayout(self)
@@ -85,16 +90,20 @@ class FloatingSearchWidget(QWidget):
         self.main_layout.addWidget(self.right_header_widget)
 
         self.search_edit = QLineEdit(self)
-        self.search_edit.addAction(toolbar_icon('search'), QLineEdit.ActionPosition.LeadingPosition)
+        self.search_action = self.search_edit.addAction(toolbar_icon('search'), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.installEventFilter(self)
         self.search_edit.returnPressed.connect(self.on_enter_pressed)
         self.search_edit.textChanged.connect(self.on_search_text_changed)
         self.main_layout.addWidget(self.search_edit)
         self.shortcut_bar = ShortcutBar(self._send_position, self)
         self.main_layout.addWidget(self.shortcut_bar)
 
+        self.result_hint = QLabel('点话术填入 · 点「发送」直发', self)
+        self.result_hint.setObjectName('helperText')
+        self.result_hint.setContentsMargins(6, 2, 4, 2)
+        self.result_hint.hide()
+        self.main_layout.addWidget(self.result_hint)
         self.scope_label = QLabel(self)
         self.scope_label.setObjectName('helperText')
         self.scope_label.setContentsMargins(6, 2, 4, 2)
@@ -106,13 +115,33 @@ class FloatingSearchWidget(QWidget):
         self.empty_label.hide()
         self.main_layout.addWidget(self.empty_label, 1)
         self.result_list = QListWidget(self)
-        self.result_list.setItemDelegate(EntryDelegate(self.result_list, numbered=True))
-        self.result_list.itemClicked.connect(self._on_item_clicked)
+        self.result_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.result_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.result_list.setAccessibleDescription('点击话术填入输入框，Ctrl+Enter 直接发送')
+        self._result_viewport = self.result_list.viewport()
+        self.direct_send_button = QPushButton('发送', self._result_viewport)
+        self.direct_send_button.setObjectName('primaryButton')
+        self.direct_send_button.setToolTip('填入聊天输入框并按回车发送（Ctrl+Enter）')
+        self.direct_send_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.direct_send_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button_width = self.direct_send_button.fontMetrics().horizontalAdvance('发送') + 18
+        self.direct_send_button.setFixedWidth(button_width)
+        self.direct_send_button.hide()
+        self._hovered_result = None
+        self.direct_send_button.clicked.connect(self._send_hovered_result)
+        self.result_list.setItemDelegate(EntryDelegate(
+            self.result_list, numbered=True, trailing_width=button_width, fit_width=True,
+        ))
+        self.result_list.itemClicked.connect(self._send_item)
+        self._result_viewport.setMouseTracking(True)
+        self._result_viewport.installEventFilter(self)
+        self.result_list.verticalScrollBar().valueChanged.connect(self._hide_result_send_button)
         self.result_list.installEventFilter(self)
         self.result_list.hide()
 
         self.results_menu = None
         self._resize_origin = None
+        self.search_edit.installEventFilter(self)
         self.setMouseTracking(True)
 
     def set_orientation(self, orientation):
@@ -141,6 +170,8 @@ class FloatingSearchWidget(QWidget):
         else:
             self.right_header_widget.hide()
             self.shortcut_bar.hide()
+            self._hide_result_send_button()
+            self.result_hint.hide()
             self.scope_label.hide()
             self.empty_label.hide()
             self.main_layout.setContentsMargins(0, 0, 0, 0)
@@ -212,6 +243,7 @@ class FloatingSearchWidget(QWidget):
         self._standby_hidden = False
         self.position_timer.stop()
         self.search_timer.stop()
+        self._hide_result_send_button()
         if self.results_menu:
             self.results_menu.close()
             self.results_menu.deleteLater()
@@ -223,6 +255,7 @@ class FloatingSearchWidget(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._hide_result_send_button()
         if not self._standby_hidden:
             self.position_timer.stop()
             self.search_edit.clear()
@@ -372,6 +405,7 @@ class FloatingSearchWidget(QWidget):
         results = self._collect_results(limit, group_filter=group_filter)
         terms = split_search_terms(self.pending_search_text)
         show_group = bool(self.pending_search_text or not group_filter or group_filter == '__favorites__')
+        self._hide_result_send_button()
         self.result_list.blockSignals(True)
         self.result_list.clear()
         for row, match in enumerate(results):
@@ -391,13 +425,39 @@ class FloatingSearchWidget(QWidget):
         self.empty_label.setText(message)
         self.empty_label.setVisible(not results)
         self.result_list.setVisible(bool(results))
+        self.result_hint.setVisible(bool(results))
+
+    def _hide_result_send_button(self):
+        if self._hovered_result is not None:
+            self._hovered_result = None
+            self.direct_send_button.hide()
+
+    def _show_result_send_button(self, pos):
+        item = self.result_list.itemAt(pos)
+        if item is None:
+            self._hide_result_send_button()
+            return
+        row = self.result_list.visualItemRect(item)
+        visible_row = row.intersected(self._result_viewport.rect())
+        width = self.direct_send_button.width()
+        height = min(self.direct_send_button.sizeHint().height(), row.height() - 4)
+        if visible_row.width() < width + 8 or visible_row.height() < height + 4:
+            self._hide_result_send_button()
+            return
+        button_rect = QRect(visible_row.right() - width - 3,
+                            visible_row.top() + (visible_row.height() - height) // 2, width, height)
+        self._hovered_result = item
+        self.direct_send_button.setGeometry(button_rect)
+        self.direct_send_button.show()
+
+    def _send_hovered_result(self):
+        item = self._hovered_result
+        self._hide_result_send_button()
+        if item is not None:
+            self._send_item(item, auto_enter=True)
 
     def _show_menu_results(self):
         results = self._collect_results(15)
-        if not results:
-            if self.results_menu:
-                self.results_menu.close()
-            return
         if self.results_menu:
             self.results_menu.close()
             self.results_menu.deleteLater()
@@ -409,6 +469,8 @@ class FloatingSearchWidget(QWidget):
             )
             action.setData((group, index, entry.get('html_content', '')))
             action.triggered.connect(self._on_menu_selected)
+        if not results:
+            self.results_menu.addAction('没有匹配的话术').setEnabled(False)
         global_pos = self.mapToGlobal(QPoint(0, 0))
         menu_height = self.results_menu.sizeHint().height()
         self.results_menu.popup(QPoint(global_pos.x(), global_pos.y() - menu_height))
@@ -420,21 +482,28 @@ class FloatingSearchWidget(QWidget):
             self.search_edit.setFocus()
 
     def eventFilter(self, obj, event):
+        if obj is getattr(self, '_result_viewport', None):
+            if event.type() == QEvent.Type.MouseMove and not event.buttons():
+                self._show_result_send_button(event.position().toPoint())
+            elif event.type() in (QEvent.Type.Leave, QEvent.Type.Resize):
+                self._hide_result_send_button()
         if event.type() == QEvent.Type.KeyPress:
             key = event.key()
             mods = event.modifiers()
             if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
                 digit_idx = key - Qt.Key.Key_1
-                if (mods & Qt.KeyboardModifier.AltModifier) or obj == self.result_list:
+                if self._orientation == '右侧' and ((mods & Qt.KeyboardModifier.AltModifier) or obj == self.result_list):
                     if digit_idx < self.result_list.count():
                         self._send_item(self.result_list.item(digit_idx))
                     return True
-            if obj == self.result_list:
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                    item = self.result_list.currentItem()
-                    if item:
-                        self._send_item(item)
-                    return True
+            right_search = self._orientation == '右侧' and obj == self.search_edit
+            modifiers = mods & ~Qt.KeyboardModifier.KeypadModifier
+            direct_send = modifiers == Qt.KeyboardModifier.ControlModifier
+            if (obj == self.result_list or (right_search and direct_send)) and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                item = self.result_list.currentItem()
+                if item:
+                    self._send_item(item, auto_enter=direct_send)
+                return True
             elif obj == self.results_menu:
                 if key not in (Qt.Key.Key_Up, Qt.Key.Key_Down, Qt.Key.Key_Return,
                                Qt.Key.Key_Enter, Qt.Key.Key_Escape, Qt.Key.Key_Tab):
@@ -442,10 +511,6 @@ class FloatingSearchWidget(QWidget):
                     QApplication.sendEvent(self.search_edit, event)
                     return True
         return super().eventFilter(obj, event)
-
-    def _on_item_clicked(self, item):
-        if item:
-            self._send_item(item)
 
     def _on_menu_selected(self):
         action = self.sender()
@@ -468,20 +533,23 @@ class FloatingSearchWidget(QWidget):
                 self.results_menu.close()
             self.search_edit.setFocus()
 
-    def _send_item(self, item):
-        self._send_position(item.data(Qt.ItemDataRole.UserRole + 1), item.data(Qt.ItemDataRole.UserRole))
+    def _send_item(self, item, *, auto_enter=False):
+        self._send_position(item.data(Qt.ItemDataRole.UserRole + 1), item.data(Qt.ItemDataRole.UserRole),
+                            auto_enter=auto_enter)
 
-    def _send_position(self, group, idx):
+    def _send_position(self, group, idx, *, auto_enter=None):
         entries = self.parent_app.data.get(group, [])
         if 0 <= idx < len(entries):
             html = entries[idx].get('html_content', '')
             if hasattr(self.parent_app, 'record_entry_usage'):
                 self.parent_app.record_entry_usage(group, idx)
             if html and self.last_tracked_hwnd:
+                paste_options = {} if auto_enter is None else {'auto_enter': auto_enter}
                 self.parent_app._do_paste_text(
                     html,
                     target_hwnd=self.last_tracked_hwnd,
                     target_focus_hwnd=self.last_tracked_focus_hwnd,
+                    **paste_options,
                 )
         self.search_edit.clear()
         self.search_edit.setFocus()
@@ -493,7 +561,7 @@ class FloatingSearchWidget(QWidget):
                 self._send_item(item)
         elif self.results_menu and self.results_menu.isVisible():
             actions = self.results_menu.actions()
-            if actions:
+            if actions and actions[0].isEnabled():
                 actions[0].trigger()
 
     def _resize_edges(self, point):

@@ -1,4 +1,4 @@
-"""QuickReply 浅色 / 深色主题，包含 Qt 控件、列表绘制、字号与 Windows 对话框标题栏。"""
+"""QuickReply 界面主题，包含 Qt 控件、列表绘制、字号与 Windows 对话框标题栏。"""
 import ctypes
 import sys
 
@@ -8,19 +8,19 @@ from PyQt6.QtWidgets import QDialog
 
 SEARCH_HINT = '搜索全部分组的话术或标签（多关键词用空格分隔）'
 
-CANVAS = '#f5f8fa'
-SURFACE = '#ffffff'
-TINT = '#e8f1f7'
-SELECTED = '#d5e8f5'
-HOVER = '#eef5f9'
-BORDER = '#c9d7e1'
-FOCUS = '#5785a3'
-INK = '#233847'
-MUTED = '#516978'
-ACCENT = '#285b79'
-DISABLED = '#70818d'
-HIGHLIGHT_BG = '#fde68a'
-HIGHLIGHT_FG = '#1f2937'
+CANVAS = '#f2f5fa'
+SURFACE = '#fcfdff'
+TINT = '#e6edf8'
+SELECTED = '#d8e6fc'
+HOVER = '#edf3fd'
+BORDER = '#c7d3e4'
+FOCUS = '#3963ad'
+INK = '#202e43'
+MUTED = '#485a74'
+ACCENT = '#244f9f'
+DISABLED = '#6b7a90'
+HIGHLIGHT_BG = '#ffe8ad'
+HIGHLIGHT_FG = '#46300c'
 
 THEMES = {
     'light': {
@@ -39,20 +39,73 @@ THEMES = {
         'HIGHLIGHT_FG': HIGHLIGHT_FG,
     },
     'dark': {
-        'CANVAS': '#181c22',
-        'SURFACE': '#20252d',
-        'TINT': '#252c36',
-        'SELECTED': '#2e475e',
-        'HOVER': '#2a313c',
-        'BORDER': '#374151',
-        'FOCUS': '#60a5fa',
-        'INK': '#e5edf5',
-        'MUTED': '#94a3b8',
-        'ACCENT': '#7dd3fc',
-        'DISABLED': '#64748b',
-        'HIGHLIGHT_BG': '#92400e',
-        'HIGHLIGHT_FG': '#fef3c7',
+        'CANVAS': '#141b27',
+        'SURFACE': '#1c2533',
+        'TINT': '#242f43',
+        'SELECTED': '#2d456c',
+        'HOVER': '#29354a',
+        'BORDER': '#394961',
+        'FOCUS': '#82aaff',
+        'INK': '#e9eff9',
+        'MUTED': '#a8b8ce',
+        'ACCENT': '#a8c4ff',
+        'DISABLED': '#8696af',
+        'HIGHLIGHT_BG': '#6c5025',
+        'HIGHLIGHT_FG': '#ffebb5',
     },
+    'lavender': {
+        'CANVAS': '#f3f0fa',
+        'SURFACE': '#fffdff',
+        'TINT': '#ece4f7',
+        'SELECTED': '#e4d7fa',
+        'HOVER': '#f5effc',
+        'BORDER': '#d5c9e5',
+        'FOCUS': '#8355bc',
+        'INK': '#322443',
+        'MUTED': '#5f5070',
+        'ACCENT': '#63379b',
+        'DISABLED': '#776886',
+        'HIGHLIGHT_BG': '#f9e6a7',
+        'HIGHLIGHT_FG': '#4d360d',
+    },
+    'teal': {
+        'CANVAS': '#edf6f3',
+        'SURFACE': '#fbfefc',
+        'TINT': '#dcefe8',
+        'SELECTED': '#cbe9de',
+        'HOVER': '#e9f5f0',
+        'BORDER': '#bdd9ce',
+        'FOCUS': '#438775',
+        'INK': '#1d3831',
+        'MUTED': '#49645c',
+        'ACCENT': '#176a56',
+        'DISABLED': '#627b72',
+        'HIGHLIGHT_BG': '#f4e6aa',
+        'HIGHLIGHT_FG': '#3b3517',
+    },
+    'amber': {
+        'CANVAS': '#fbf4ea',
+        'SURFACE': '#fffdf9',
+        'TINT': '#f8e8d5',
+        'SELECTED': '#f6dec2',
+        'HOVER': '#fcf1e3',
+        'BORDER': '#e6ceb5',
+        'FOCUS': '#af683e',
+        'INK': '#402c22',
+        'MUTED': '#6e5548',
+        'ACCENT': '#9a431d',
+        'DISABLED': '#806b60',
+        'HIGHLIGHT_BG': '#ffe0a3',
+        'HIGHLIGHT_FG': '#4b2c11',
+    },
+}
+
+THEME_LABELS = {
+    'light': '浅色',
+    'dark': '深色',
+    'lavender': '雾紫',
+    'teal': '松石绿',
+    'amber': '暖橙',
 }
 
 _ACTIVE_THEME = 'light'
@@ -92,6 +145,7 @@ def build_stylesheet(colors, font_size=None):
         background: {c['SURFACE']}; color: {c['INK']}; border: 1px solid {c['BORDER']};
         border-radius: 4px; padding: 4px 8px;
     }}
+    QPushButton#shortcutButton {{ padding: 3px 6px; }}
     QPushButton:hover {{ background: {c['HOVER']}; }}
     QPushButton#primaryButton:enabled, QPushButton:default:enabled {{
         background: {c['TINT']}; color: {c['ACCENT']}; border-color: {c['FOCUS']};

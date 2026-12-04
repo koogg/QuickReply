@@ -1,11 +1,11 @@
 from html import escape
 
 from PyQt6.QtCore import Qt, QSize, QRect
-from PyQt6.QtGui import QColor, QFont, QFontMetrics
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
 
 from widgets.theme import current_theme_colors
 from PyQt6.QtWidgets import QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
-from utils import get_entry_preview, make_entry_label, search_match_excerpt
+from utils import get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview
 
 
 def make_entry_list_item(match, terms, preview_length, *, group_role, show_group,
@@ -15,28 +15,43 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
     tags = entry.get('tags', [])
     item = QListWidgetItem(make_entry_label(preview, group, tags, show_group=show_group))
     details = [group] if show_group else []
-    if tag_badges and tags:
-        item.setData(EntryDelegate.TAGS, tags)
-    else:
-        details.extend(f'#{tag}' for tag in tags)
+    color = entry.get('color', '')
+    title = entry.get('title', '').strip()
+    marked = color and QColor.isValidColorName(color) and (tags or title)
+    visible_preview = preview
+    if marked:
+        label = next((tag for tag in tags if _find_highlight_spans(tag, terms)), tags[0]) if tags else preview
+        suffix = f' +{len(tags) - 1}' if len(tags) > 1 else ''
+        body = plain if preview_length is None else truncate_preview(plain, preview_length)
+        item.setData(EntryDelegate.MARK_LABEL, (label, suffix))
+        item.setData(EntryDelegate.BODY_PREVIEW, body)
+        visible_preview = f'{label} {body}'
+        if tags and title:
+            details.insert(0, preview)
+            visible_preview += f' {preview}'
+    excerpt = search_match_excerpt(plain, visible_preview, terms)
+    if not marked:
+        if tag_badges and tags and not excerpt:
+            item.setData(EntryDelegate.TAGS, tags)
+        elif not tag_badges:
+            details.extend(f'#{tag}' for tag in tags)
     if show_usage:
         count = int(entry.get('use_count', 0) or 0)
         if count > 0:
             details.append(f'已用{count}次')
-    excerpt = search_match_excerpt(plain, preview, terms)
     if excerpt:
         details.insert(0, excerpt)
     item.setData(Qt.ItemDataRole.UserRole, index)
     item.setData(group_role, group)
     item.setData(EntryDelegate.PREVIEW, preview)
     item.setData(EntryDelegate.DETAILS, '  '.join(details))
-    item.setData(EntryDelegate.COLOR, entry.get('color', ''))
+    item.setData(EntryDelegate.COLOR, color)
     item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
     item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
     if row is not None and row < 9:
         item.setData(EntryDelegate.INDEX_PREFIX, f'{row + 1}. ')
-    if tag_badges and tags:
-        item.setToolTip(escape('、'.join(tags)) + '<br>' + escape(plain or preview))
+    if (tag_badges or marked) and tags:
+        item.setToolTip('<br>'.join(escape(part) for part in (title, '、'.join(tags), plain) if part))
     else:
         item.setToolTip(entry.get('html_content', ''))
     return item
@@ -107,7 +122,7 @@ def _draw_highlighted_text(painter, rect, flags, text, font, default_color, term
 
 
 class EntryDelegate(QStyledItemDelegate):
-    """正文/标题占首行，搜索来源、标签与统计占次行，支持左侧色条、置顶标识与关键词高亮。"""
+    """绘制话术预览、标记色标签、辅助信息、置顶标识与关键词高亮。"""
 
     PREVIEW = Qt.ItemDataRole.UserRole + 3
     DETAILS = Qt.ItemDataRole.UserRole + 4
@@ -116,45 +131,66 @@ class EntryDelegate(QStyledItemDelegate):
     HIGHLIGHT_TERMS = Qt.ItemDataRole.UserRole + 8
     INDEX_PREFIX = Qt.ItemDataRole.UserRole + 9
     TAGS = Qt.ItemDataRole.UserRole + 10
+    MARK_LABEL = Qt.ItemDataRole.UserRole + 11
+    BODY_PREVIEW = Qt.ItemDataRole.UserRole + 12
 
     @staticmethod
-    def _draw_tag_badges(painter, line, font, tags, color, colors, terms):
-        badge_color = QColor(color)
-        if badge_color.isValid():
-            channels = [badge_color.redF(), badge_color.greenF(), badge_color.blueF()]
-            linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-                      for c in channels]
-            luminance = sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
-            ink = QColor('#000000' if luminance > 0.179 else '#ffffff')
-        else:
-            badge_color = QColor(colors['SELECTED'])
-            ink = QColor(colors['INK'])
+    def _draw_mark_badge(painter, line, font, label, suffix, color, terms, has_body):
         metrics = QFontMetrics(font)
-        tag_font = QFont(font)
-        available = line.width() // 2
-        for tag in tags:
-            if available < 18:
-                break
-            text = metrics.elidedText(tag, Qt.TextElideMode.ElideRight, available - 10)
-            width = metrics.horizontalAdvance(text) + 8
-            rect = QRect(line.left(), line.top(), width, line.height())
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(badge_color)
-            painter.drawRoundedRect(rect, 3, 3)
-            tag_font.setUnderline(bool(_find_highlight_spans(tag, terms)))
-            painter.setFont(tag_font)
-            painter.setPen(ink)
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
-            available -= width + 4
-            line.setLeft(line.left() + width + 4)
+        available = line.width() // 2 if has_body else line.width()
+        room = available - metrics.horizontalAdvance(suffix) - 12
+        if room < metrics.horizontalAdvance('…'):
+            return False
+        text = metrics.elidedText(label, Qt.TextElideMode.ElideRight, room)
+        width = metrics.horizontalAdvance(text + suffix) + 12
+        badge = QRect(line.left(), line.top(), width, line.height())
+        channels = (color.redF(), color.greenF(), color.blueF())
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        luminance = sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawRoundedRect(badge, 5, 5)
+        badge_font = QFont(font)
+        badge_font.setUnderline(bool(_find_highlight_spans(text, terms)))
+        painter.setFont(badge_font)
+        painter.setPen(QColor('#000000' if luminance > 0.179 else '#ffffff'))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text + suffix)
+        painter.restore()
+        line.setLeft(badge.right() + 7)
+        return True
 
-    def __init__(self, parent, *, numbered=False):
+    @staticmethod
+    def _draw_tag_badge(painter, line, font, tags, colors, terms, has_details):
+        metrics = QFontMetrics(font)
+        available = line.width() // 2 if has_details else line.width()
+        primary = next((tag for tag in tags if _find_highlight_spans(tag, terms)), tags[0])
+        suffix = f' +{len(tags) - 1}' if len(tags) > 1 else ''
+        room = available - metrics.horizontalAdvance(suffix) - 8
+        if room < metrics.horizontalAdvance('…'):
+            return
+        text = metrics.elidedText(primary, Qt.TextElideMode.ElideRight, room) + suffix
+        width = metrics.horizontalAdvance(text) + 8
+        badge = QRect(line.left(), line.top(), width, line.height())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(colors['TINT']))
+        painter.drawRoundedRect(badge, 3, 3)
+        painter.setPen(QColor(colors['INK']))
+        painter.setFont(font)
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
+        line.setLeft(badge.right() + 5)
+
+    def __init__(self, parent, *, numbered=False, trailing_width=0, fit_width=False):
         super().__init__(parent)
         self.numbered = numbered
+        self.trailing_width = trailing_width
+        self.fit_width = fit_width
 
     def sizeHint(self, option, index):
-        lines = 2 if index.data(self.DETAILS) else 1
-        return QSize(super().sizeHint(option, index).width(), option.fontMetrics.height() * lines + 10)
+        lines = 2 if index.data(self.DETAILS) or index.data(self.TAGS) else 1
+        width = 0 if self.fit_width else super().sizeHint(option, index).width()
+        return QSize(width, option.fontMetrics.height() * lines + 10)
 
     def paint(self, painter, option, index):
         style_option = QStyleOptionViewItem(option)
@@ -165,17 +201,19 @@ class EntryDelegate(QStyledItemDelegate):
         colors = current_theme_colors()
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         color_hex = index.data(self.COLOR) or ''
-        if color_hex and QColor.isValidColorName(color_hex):
+        mark_label = index.data(self.MARK_LABEL)
+        if not mark_label and color_hex and QColor.isValidColorName(color_hex):
             bar_rect = QRect(option.rect.left() + 2, option.rect.top() + 3, 3, max(6, option.rect.height() - 6))
             painter.fillRect(bar_rect, QColor(color_hex))
 
-        area = option.rect.adjusted(10, 4, -8, -4)
+        area = option.rect.adjusted(10, 4, -8 - self.trailing_width, -4)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         details = index.data(self.DETAILS)
         terms = index.data(self.HIGHLIGHT_TERMS) or []
         line = QRect(area)
-        if details:
-            line.setHeight(option.fontMetrics.height())
+        tags = index.data(self.TAGS)
+        if details or tags:
+            line.setHeight(option.fontMetrics.height() + (2 if mark_label else 0))
 
         prefix = index.data(self.INDEX_PREFIX) or ''
         if self.numbered:
@@ -194,16 +232,21 @@ class EntryDelegate(QStyledItemDelegate):
             painter.drawText(pin_rect, flags, ' ★')
             line.setRight(pin_rect.left() - 1)
         detail_left = line.left()
-        tags = index.data(self.TAGS)
-        if tags:
-            self._draw_tag_badges(painter, line, option.font, tags, color_hex, colors, terms)
-        _draw_highlighted_text(painter, line, flags, preview, option.font, colors['INK'], terms)
+        if mark_label:
+            label, suffix = mark_label
+            body = index.data(self.BODY_PREVIEW) or ''
+            if self._draw_mark_badge(painter, line, option.font, label, suffix, QColor(color_hex), terms, bool(body)):
+                preview = body
+        if line.width() > 0 and preview:
+            _draw_highlighted_text(painter, line, flags, preview, option.font, colors['INK'], terms)
 
-        if details:
+        if details or tags:
             detail_rect = QRect(detail_left, line.bottom() + 1, area.right() - detail_left + 1, area.height() - line.height() - 1)
-            font = painter.font()
+            font = QFont(option.font)
             if font.pointSizeF() > 0:
                 font.setPointSizeF(max(8, font.pointSizeF() - 1))
+            if tags:
+                self._draw_tag_badge(painter, detail_rect, font, tags, colors, terms, bool(details))
             _draw_highlighted_text(
                 painter, detail_rect, flags, details, font,
                 colors['ACCENT'] if selected else colors['MUTED'], terms,

@@ -21,7 +21,9 @@ from utils import (
     invalidate_entry_pinyin_cache, iter_matching_entries, logger, record_entry_usage, split_search_terms,
 )
 from listeners.hotkey_listener import HotKeyListenerThread
-from services.entry_management import edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order
+from services.entry_management import (
+    edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order, transfer_entries,
+)
 from services.group_tree import (
     GROUP_SEP, delete_group_tree, format_group_display,
     group_sibling_positions, insert_subgroup_order, move_group_block, rename_group_tree,
@@ -189,6 +191,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.favorite_filter_btn.toggled.connect(lambda _: self.refresh_entry_list())
         search_row.addWidget(self.favorite_filter_btn)
         right_layout.addLayout(search_row)
+
+        self.scope_label = QLabel()
+        self.scope_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.scope_label.setObjectName('helperText')
+        self.scope_label.setMinimumWidth(0)
+        right_layout.addWidget(self.scope_label)
 
         self.entry_list = QListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
@@ -460,7 +468,13 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
                 group_role=self.ENTRY_GROUP_ROLE, show_group=show_group, show_usage=True,
             ))
         self.entry_list.blockSignals(False)
-        empty = self.entry_list.count() == 0
+        count = self.entry_list.count()
+        scope = '常用话术' if favorites_only else ('全部分组' if filter_text else current_group)
+        summary = f'找到 {count} 条' if filter_text else f'{count} 条'
+        self.scope_label.setText(f'{scope} · {summary}' if scope else '')
+        self.scope_label.setToolTip(self.scope_label.text())
+        self.scope_label.setVisible(bool(scope))
+        empty = count == 0
         self.empty_label.setText(
             '暂无置顶或常用话术' if favorites_only and not filter_text else
             '没有找到匹配的话术' if filter_text else
@@ -608,8 +622,31 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             item = self.entry_list.item(row)
             if item.data(self.ENTRY_GROUP_ROLE) == group and item.data(Qt.ItemDataRole.UserRole) == index:
                 self.entry_list.setCurrentRow(row)
+                self.entry_list.scrollToItem(item)
                 return True
         return False
+
+    def _clear_entry_filters(self):
+        with QSignalBlocker(self.search_edit), QSignalBlocker(self.favorite_filter_btn):
+            self.search_edit.clear()
+            self.favorite_filter_btn.setChecked(False)
+
+    def _locate_selected_entry(self):
+        positions = self._selected_entry_positions()
+        if sum(map(len, positions.values())) != 1:
+            return
+        group, indices = next(iter(positions.items()))
+        for row in range(self.group_list.count()):
+            group_item = self.group_list.item(row)
+            if group_item.data(self.GROUP_ROLE) == group:
+                self._clear_entry_filters()
+                with QSignalBlocker(self.group_list):
+                    self.group_list.setCurrentItem(group_item)
+                self.group_list.scrollToItem(group_item)
+                self.refresh_entry_list()
+                self._select_entry(group, next(iter(indices)))
+                self.entry_list.setFocus()
+                return
 
     def _get_entry_group(self, item):
         if not item:
@@ -628,8 +665,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
                 positions.setdefault(group, set()).add(index)
         return positions
 
-    def _refresh_after_entry_update(self, positions):
-        self.refresh_group_list()
+    def _refresh_after_entry_update(self, positions, *, selected_group=None):
+        self.refresh_group_list(selected_group)
         with QSignalBlocker(self.entry_list):
             first = None
             for row in range(self.entry_list.count()):
@@ -645,8 +682,11 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
     def _show_entry_context_menu(self, pos):
         item = self.entry_list.itemAt(pos)
-        if item is not None and not item.isSelected():
-            self.entry_list.setCurrentItem(item)
+        if item is not None:
+            if item.isSelected():
+                self.entry_list.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
+            else:
+                self.entry_list.setCurrentItem(item)
         self._entry_actions_menu(self.entry_list.mapToGlobal(pos))
 
     def _show_entry_actions(self):
@@ -656,6 +696,16 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         positions = self._selected_entry_positions()
         selected = [(group, index) for group, indices in positions.items() for index in sorted(indices)]
         menu = QMenu(self)
+        if self.search_edit.text().strip() or self.favorite_filter_btn.isChecked():
+            locate = menu.addAction('定位到原分组', self._locate_selected_entry)
+            locate.setEnabled(len(selected) == 1)
+        edit = menu.addAction('编辑话术…', lambda: self._edit_group_entry(*selected[0]))
+        edit.setEnabled(len(selected) == 1)
+        menu.addSeparator()
+        move = menu.addAction('移动到分组…', lambda: self._choose_entry_destination(copy_entries=False))
+        move.setEnabled(bool(selected) and (len(positions) > 1 or len(self.group_order) > 1))
+        copy = menu.addAction('复制到分组…', lambda: self._choose_entry_destination(copy_entries=True))
+        copy.setEnabled(bool(selected))
         batch = menu.addAction('批量编辑颜色和标签…', self._edit_selected_entries)
         batch.setEnabled(bool(selected))
         menu.addSeparator()
@@ -664,6 +714,45 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         manage = menu.addAction('管理快捷短语…', self._manage_shortcuts)
         manage.setEnabled(bool(ordered_shortcuts(self.data, self.group_order)))
         menu.exec(pos)
+
+    def _choose_entry_destination(self, *, copy_entries):
+        positions = self._selected_entry_positions()
+        if not positions:
+            return
+        groups = [group for group in self.group_order if group in self.data]
+        if not copy_entries and len(positions) == 1:
+            groups = [group for group in groups if group not in positions]
+        if not groups:
+            return
+        verb = '复制' if copy_entries else '移动'
+        count = sum(map(len, positions.values()))
+        label = f'为选中的 {count} 条话术选择目标分组'
+        if not copy_entries and len(positions) > 1:
+            label += '\n已在目标分组的话术会保留原位。'
+        default = next((row for row, group in enumerate(groups) if group not in positions), 0)
+        target, accepted = QInputDialog.getItem(self, f'{verb}话术', label, groups, default, False)
+        if not accepted:
+            return
+        indices = self._save_entry_transfer(positions, target, copy_entries=copy_entries)
+        if indices is None:
+            return
+        self._clear_entry_filters()
+        self._refresh_after_entry_update({target: indices}, selected_group=target)
+        self.group_list.scrollToItem(self.group_list.currentItem())
+        self.entry_list.setFocus()
+        self.statusBar().showMessage(f'已{verb} {len(indices)} 条话术到「{target}」', 4500)
+
+    def _save_entry_transfer(self, positions, target, *, copy_entries):
+        try:
+            result = transfer_entries(self.data, self.group_order, positions, target, copy_entries=copy_entries)
+        except ValueError as error:
+            QMessageBox.warning(self, '无法整理话术', str(error))
+            return None
+        if result is not None:
+            data, indices = result
+            if self._snapshot_before_batch() and self._commit_groups(data):
+                return indices
+        return None
 
     def _edit_selected_entries(self):
         positions = self._selected_entry_positions()
@@ -682,7 +771,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def _snapshot_before_batch(self):
         if self._create_pre_action_snapshot():
             return True
-        QMessageBox.warning(self, '无法批量修改', '操作前快照创建失败。')
+        QMessageBox.warning(self, '无法整理话术', '操作前快照创建失败。')
         return False
 
     def _add_selected_shortcuts(self):
@@ -802,32 +891,20 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         dialog.deleteLater()
 
     def delete_selected_entries(self):
-        items = self.entry_list.selectedItems()
-        if not items:
+        deletions = self._selected_entry_positions()
+        if not deletions:
             return
-        count = len(items)
-        msg = f'确定要删除选中的 {count} 个话术吗？'
-        if count == 1:
-            msg = '确定要删除该话术吗？'
+        count = sum(map(len, deletions.values()))
+        msg = '确定要删除该话术吗？' if count == 1 else f'确定要删除选中的 {count} 条话术吗？'
         confirm = QMessageBox.question(
             self, '确认删除', msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        deletions = {}
-        for item in items:
-            group = self._get_entry_group(item)
-            if not group:
-                continue
-            idx = item.data(Qt.ItemDataRole.UserRole)
-            if group not in deletions:
-                deletions[group] = []
-            deletions[group].append(idx)
         data = self.data.copy()
         for group, indices in deletions.items():
-            removed = set(indices)
-            data[group] = [entry for i, entry in enumerate(data[group]) if i not in removed]
+            data[group] = [entry for i, entry in enumerate(self.data[group]) if i not in indices]
         if self._commit_groups(data):
             self.refresh_group_list()
 
@@ -840,29 +917,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         if target not in self.data:
             event.ignore()
             return
-        selected = {}
-        for item in self.entry_list.selectedItems():
-            source = self._get_entry_group(item)
-            if source != target:
-                selected.setdefault(source, set()).add(item.data(Qt.ItemDataRole.UserRole))
-        data = self.data.copy()
-        moved = []
-        for source in self.group_order:
-            if source in selected:
-                remaining = []
-                for i, entry in enumerate(data[source]):
-                    if i in selected[source]:
-                        moved.append(entry)
-                    else:
-                        remaining.append(entry)
-                data[source] = remaining
-        if moved:
-            data[target] = [*data[target], *moved]
-            if self._commit_groups(data):
-                self.refresh_group_list()
-                event.accept()
-                return
-        event.ignore()
+        positions = self._selected_entry_positions()
+        if self._save_entry_transfer(positions, target, copy_entries=False) is None:
+            event.ignore()
+            return
+        self.refresh_group_list()
+        event.accept()
 
     def _move_entry(self, offset):
         positions = self._selected_entry_positions()
@@ -916,6 +976,9 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         ):
             if btn is not None:
                 btn.setIcon(toolbar_icon(icon_name))
+        for view in (getattr(self, 'quick_popup', None), getattr(self, 'floating_search', None)):
+            if view is not None:
+                view.refresh_theme_icons()
 
     def _apply_startup(self):
         enabled = self.settings.get('startup_enabled', False)

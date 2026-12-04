@@ -1,4 +1,5 @@
 from PyQt6.QtCore import Qt, QSize, QTime
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox,
@@ -16,6 +17,7 @@ from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT
 from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
 from services.process_matcher import normalize_process_list
 from widgets.hotkey_edit import HotkeyLineEdit
+from widgets.theme import THEMES, THEME_LABELS
 
 DOCK_PROCESS_PRESETS = (
     'Weixin.exe', 'WeChat.exe', 'WXWork.exe', 'QQ.exe', 'TIM.exe', 'DingTalk.exe',
@@ -38,6 +40,15 @@ def _form(parent=None):
 def _section(title):
     box = QGroupBox(title)
     return box, _form(box)
+
+
+def _theme_swatch(colors):
+    swatch = QPixmap(29, 14)
+    swatch.fill(QColor(colors['BORDER']))
+    with QPainter(swatch) as painter:
+        for index, role in enumerate(('SURFACE', 'SELECTED', 'ACCENT')):
+            painter.fillRect(1 + index * 9, 1, 9, 12, QColor(colors[role]))
+    return QIcon(swatch)
 
 
 class BackupSection(QGroupBox):
@@ -199,8 +210,9 @@ class SettingsDialog(QDialog):
         self.send_mode_combo.setCurrentIndex(max(0, sm_idx))
         inner.addRow('发送方式', self.send_mode_combo)
         self.theme_combo = QComboBox()
-        self.theme_combo.addItem('浅色', 'light')
-        self.theme_combo.addItem('深色', 'dark')
+        self.theme_combo.setIconSize(QSize(29, 14))
+        for key, label in THEME_LABELS.items():
+            self.theme_combo.addItem(_theme_swatch(THEMES[key]), label, key)
         theme_idx = self.theme_combo.findData(self.settings.get('theme', 'light'))
         self.theme_combo.setCurrentIndex(max(0, theme_idx))
         inner.addRow('主题', self.theme_combo)
@@ -329,19 +341,32 @@ class SettingsDialog(QDialog):
         dialog.setWindowIcon(toolbar_icon('data'))
         dialog.setWindowTitle('数据管理')
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('JSON 导出仅包含话术和设置；需要连同图片和附件迁移请使用 ZIP 完整备份包。'))
-        for title, callback in (
-            ('导出话术 JSON…', self.parent_app.export_data),
-            ('导入话术 JSON…', self.parent_app.import_data),
-            ('导出完整 ZIP 备份包（含附件）…', self.parent_app.export_zip_data),
-            ('导入完整 ZIP 备份包（含附件）…', self.parent_app.import_zip_data),
-            ('从历史备份恢复…', lambda: self.parent_app.open_backup_restore_dialog(dialog)),
-            ('清理未引用附件…', self.parent_app._clean_unused_files),
-            ('管理媒体回收区…', lambda: self.parent_app.open_trash_dialog(dialog)),
-        ):
-            button = QPushButton(title)
-            button.clicked.connect(callback)
-            layout.addWidget(button)
+        include_settings = QCheckBox('导入 / 导出时同时迁移设置', dialog)
+        include_settings.setToolTip('默认只迁移话术和分组。导入时保留本机设置。')
+        layout.addWidget(include_settings)
+        sections = (
+            ('ZIP（含图片和附件）', (
+                ('导出 ZIP…', lambda: self.parent_app.export_zip_data(include_settings=include_settings.isChecked())),
+                ('导入 ZIP…', lambda: self.parent_app.import_zip_data(include_settings=include_settings.isChecked())),
+            )),
+            ('JSON（不含图片和附件）', (
+                ('导出 JSON…', lambda: self.parent_app.export_data(include_settings=include_settings.isChecked())),
+                ('导入 JSON…', lambda: self.parent_app.import_data(include_settings=include_settings.isChecked())),
+            )),
+            ('恢复与清理', (
+                ('从历史备份恢复…', lambda: self.parent_app.open_backup_restore_dialog(dialog)),
+                ('清理未引用附件…', self.parent_app._clean_unused_files),
+                ('管理媒体回收区…', lambda: self.parent_app.open_trash_dialog(dialog)),
+            )),
+        )
+        for title, actions in sections:
+            section = QGroupBox(title)
+            row = QHBoxLayout(section)
+            for label, callback in actions:
+                button = QPushButton(label)
+                button.clicked.connect(callback)
+                row.addWidget(button)
+            layout.addWidget(section)
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         close.rejected.connect(dialog.reject)
         layout.addWidget(close)
