@@ -249,7 +249,7 @@ def test_title_bar_paints_light_background(qapp):
 
 def test_theme_reaches_main_list_and_dialog_controls(qapp):
     from PyQt6.QtGui import QPalette
-    from PyQt6.QtWidgets import QInputDialog, QLineEdit
+    from PyQt6.QtWidgets import QInputDialog, QLineEdit, QTabWidget
     from widgets.settings_dialog import SettingsDialog
     from widgets.theme import CANVAS, SURFACE, SELECTED, INK
 
@@ -260,6 +260,13 @@ def test_theme_reaches_main_list_and_dialog_controls(qapp):
     for dialog in (group_dialog, settings):
         dialog.ensurePolished()
         assert dialog.palette().window().color().name() == CANVAS
+    main_image = window.grab().toImage()
+    assert main_image.pixelColor(3, main_image.height() - 4).name() == CANVAS
+    tabs = settings.findChild(QTabWidget)
+    for index in range(tabs.count()):
+        tabs.setCurrentIndex(index)
+        page_image = tabs.currentWidget().viewport().grab().toImage()
+        assert page_image.pixelColor(3, page_image.height() // 2).name() == CANVAS
     for control in (window.search_edit, group_dialog.findChild(QLineEdit), settings.dock_width_spin):
         control.ensurePolished()
         palette = control.palette()
@@ -289,10 +296,10 @@ def test_color_themes_apply_to_open_windows_and_round_trip_settings(qapp, tmp_pa
     try:
         combo = settings.theme_combo
         assert [combo.itemData(row) for row in range(combo.count())] == [
-            'light', 'dark', 'lavender', 'teal', 'amber',
+            'light', 'dark', 'lavender', 'teal', 'amber', 'berry',
         ]
         assert all(not combo.itemIcon(row).isNull() for row in range(combo.count()))
-        for key in ('dark', 'light', 'lavender', 'teal', 'amber'):
+        for key in ('dark', 'light', 'lavender', 'teal', 'amber', 'berry'):
             combo.setCurrentIndex(combo.findData(key))
             atomic_write_json(path, build_document(window.data, window.group_order, settings.get_settings()))
             window.settings['theme'] = load_json_document(path)['settings']['theme']
@@ -306,6 +313,11 @@ def test_color_themes_apply_to_open_windows_and_round_trip_settings(qapp, tmp_pa
             for control in (window.entry_list, window.quick_popup.entry_list, window.floating_search.result_list):
                 control.ensurePolished()
                 assert control.palette().color(QPalette.ColorRole.Highlight).name() == colors['SELECTED']
+            send = window.floating_search.direct_send_button
+            send.ensurePolished()
+            assert send.palette().buttonText().color().name() == colors.get('SEND_FG', colors['ACCENT'])
+            image = send.grab().toImage()
+            assert image.pixelColor(6, image.height() // 2).name() == colors.get('SEND_BG', colors['TINT'])
             assert window.quick_popup.search_action.icon().cacheKey() == toolbar_icon('quick').cacheKey()
             assert window.floating_search.search_action.icon().cacheKey() == toolbar_icon('search').cacheKey()
             assert window.floating_search.search_action.icon().cacheKey() != old_icon
@@ -314,6 +326,7 @@ def test_color_themes_apply_to_open_windows_and_round_trip_settings(qapp, tmp_pa
 
         assert SettingsDialog({'theme': 'unknown'}, window).theme_combo.currentData() == 'light'
         assert SettingsDialog({'theme': 'amber'}, window).theme_combo.currentData() == 'amber'
+        assert SettingsDialog({'theme': 'berry'}, window).theme_combo.currentText() == '莓红'
         window.settings['theme'] = 'unknown'
         window._apply_appearance()
         assert current_theme_name() == 'light'
@@ -347,7 +360,7 @@ def test_native_dialog_caption_matches_title_bar(qapp, monkeypatch):
 
     monkeypatch.setattr(ctypes.windll.dwmapi, 'DwmSetWindowAttribute', record)
     try:
-        for key in ('light', 'dark', 'teal'):
+        for key in ('light', 'dark', 'amber', 'berry'):
             apply_theme(qapp, key)
             dialog = QInputDialog()
             dialog.show()
@@ -362,11 +375,12 @@ def test_native_dialog_caption_matches_title_bar(qapp, monkeypatch):
 
 
 def test_home_toolbar_icons_and_window_identity(qapp):
-    from PyQt6.QtWidgets import QLabel
+    from PyQt6.QtWidgets import QLabel, QPushButton
     from widgets.settings_dialog import SettingsDialog
 
     window = LayoutOnlyWindow()
     assert not window.windowIcon().isNull()
+    assert not any(button.text() == '⋯' for button in window.findChildren(QPushButton))
     assert not window.title_bar.icon_label.pixmap().isNull()
     settings = SettingsDialog({}, window)
     assert settings.windowIcon().cacheKey() == window.settings_btn.icon().cacheKey()

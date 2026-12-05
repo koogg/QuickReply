@@ -49,7 +49,7 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
   - `process_matcher.py`：前台窗口进程名提取及白/黑名单匹配。
   - `window_activation.py`、`window_filters.py`：目标焦点恢复、`SendInput` `Ctrl+V`/`Enter` 与 Shell 窗口过滤。
   - `stats_service.py`：本机每日及累计发送计数汇总与清理。
-  - `ai_assistant.py`：本地话术 Top-K 召回、内置 4 套客服提示词模板与 OpenAI 兼容异步请求。
+  - `ai_assistant.py`：内置 4 套客服提示词模板与 OpenAI 兼容异步请求。
   - `ai_credentials.py`：当前 Windows 用户范围内的 DPAPI 加密、解密与备份凭据清理。
 - `tests/`：pytest 单元测试与离屏 UI 回归测试。
 - `Date.json`：本地业务数据和用户设置。

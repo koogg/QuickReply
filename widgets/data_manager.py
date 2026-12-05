@@ -18,7 +18,7 @@ from config import (
 from services.archive_service import (
     empty_trash_dir, export_backup_zip, import_backup_zip,
     inspect_backup_zip, list_backup_files, list_trash_files,
-    restore_trash_file,
+    restore_trash_file, trash_backup_file,
 )
 from services.ai_credentials import KEY_FIELDS, LEGACY_KEY, protect_settings, strip_credentials
 from services.data_store import (
@@ -346,7 +346,8 @@ class DataManagerMixin:
         dialog.setWindowTitle('从历史备份恢复')
         dialog.setMinimumSize(460, 320)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('选择一个历史 JSON 备份（恢复前会自动保留当前快照）：'))
+        hint = QLabel('选择一个历史 JSON 备份（恢复前会自动保留当前快照）。')
+        layout.addWidget(hint)
         lst = QListWidget(dialog)
         for info in items:
             ts = datetime.fromtimestamp(info['mtime']).strftime('%Y-%m-%d %H:%M:%S')
@@ -358,6 +359,7 @@ class DataManagerMixin:
 
         btns = QDialogButtonBox()
         restore_btn = btns.addButton('恢复所选备份', QDialogButtonBox.ButtonRole.AcceptRole)
+        delete_btn = btns.addButton('删除所选备份', QDialogButtonBox.ButtonRole.ActionRole)
         btns.addButton('关闭', QDialogButtonBox.ButtonRole.RejectRole)
         layout.addWidget(btns)
         btns.rejected.connect(dialog.reject)
@@ -397,7 +399,32 @@ class DataManagerMixin:
             else:
                 self._data_write_blocked = previous_write_blocked
 
+        def _do_delete():
+            current = lst.currentItem()
+            if current is None:
+                return
+            name = Path(current.data(256)).name
+            confirm = QMessageBox.question(
+                dialog, '确认删除备份',
+                f'确定删除「{name}」吗？\n文件会移入备份目录的「已删除」文件夹，可手动移回。',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if confirm != QMessageBox.StandardButton.Yes:
+                return
+            try:
+                trash_backup_file(BACKUP_DIR, name)
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(dialog, '删除备份失败', str(error))
+                return
+            lst.takeItem(lst.row(current))
+            if lst.count() == 0:
+                hint.setText('当前没有可恢复的历史备份。')
+                restore_btn.setEnabled(False)
+                delete_btn.setEnabled(False)
+
         restore_btn.clicked.connect(_do_restore)
+        delete_btn.clicked.connect(_do_delete)
         dialog.exec()
         dialog.deleteLater()
 

@@ -11,6 +11,7 @@ from services.archive_service import (
     list_backup_files,
     list_trash_files,
     restore_trash_file,
+    trash_backup_file,
 )
 from services.data_store import DataValidationError, IMPORT_CONFLICT_APPEND, build_document
 
@@ -102,3 +103,22 @@ def test_backup_listing_and_trash_restore_and_empty(tmp_path):
     (batch / 'drop.txt').write_text('bye', encoding='utf-8')
     assert empty_trash_dir(trash_dir) == 1
     assert list_trash_files(trash_dir) == []
+
+
+def test_trashing_one_backup_keeps_other_files_and_existing_deleted_copies(tmp_path):
+    root = tmp_path / 'backup'
+    root.mkdir()
+    selected = root / 'selected.json'
+    other = root / 'other.json'
+    selected.write_bytes(b'first')
+    other.write_bytes(b'other')
+
+    first = trash_backup_file(root, selected.name)
+    assert [item['name'] for item in list_backup_files(root)] == [other.name]
+    selected.write_bytes(b'second')
+    second = trash_backup_file(root, selected.name)
+    assert first.read_bytes() == b'first' and second.read_bytes() == b'second'
+    assert second.is_relative_to(first.parent) and second != first
+    assert other.read_bytes() == b'other'
+    with pytest.raises(ValueError):
+        trash_backup_file(root, '../outside.json')

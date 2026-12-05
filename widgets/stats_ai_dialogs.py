@@ -1,4 +1,4 @@
-"""本机使用统计弹窗与“本地召回 + 自带模型”AI 辅助回复弹窗。"""
+"""本机使用统计和 AI 辅助回复弹窗。"""
 
 import os
 from ctypes import windll
@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
 from config import AI_BASE_URL_DEFAULT, AI_MODEL_DEFAULT
 from services.ai_assistant import (
     AI_PROMPT_TEMPLATES, AIReplyWorker, DEFAULT_SYSTEM_PROMPT,
-    build_chat_messages, recall_relevant_entries,
+    build_chat_messages, resolve_system_prompt,
 )
 from services.stats_service import summarize_usage
 from services.ai_credentials import CredentialError, read_api_key
@@ -121,14 +121,12 @@ class UsageStatsDialog(QDialog):
 
 
 class AIReplyDialog(QDialog):
-    """本地召回参考话术 + 自带 OpenAI 兼容模型生成回复草稿（不自动发送）。"""
+    """使用配置的模型生成可编辑的回复草稿。"""
 
-    def __init__(self, data, group_order, settings, on_paste_text,
+    def __init__(self, settings, on_paste_text,
                  *, target_hwnd=None, target_focus_hwnd=None,
                  remembered_target=None, parent=None):
         super().__init__(parent)
-        self.data = data
-        self.group_order = group_order
         self.settings = settings or {}
         self.on_paste_text = on_paste_text
         self.remembered_target = None
@@ -146,28 +144,21 @@ class AIReplyDialog(QDialog):
         self.finished.connect(self._target_timer.stop)
         self._worker = None
 
-        self.setWindowTitle('AI 辅助回复（本地召回 + 自带模型）')
+        self.setWindowTitle('AI 辅助回复')
         self.setWindowIcon(toolbar_icon('ai'))
-        self.setMinimumSize(560, 480)
+        self.setMinimumSize(560, 380)
         layout = QVBoxLayout(self)
 
         layout.addWidget(QLabel('输入或粘贴客户提问：'))
         self.query_edit = QTextEdit(self)
         self.query_edit.setMaximumHeight(90)
         self.query_edit.setPlaceholderText('例如：你们什么时候发货，发什么快递？')
-        self.query_edit.textChanged.connect(self._refresh_recalled)
         layout.addWidget(self.query_edit)
-
-        layout.addWidget(QLabel('本地话术库召回参考（可直接双击粘贴）：'))
-        self.recall_list = QListWidget(self)
-        self.recall_list.setMaximumHeight(130)
-        self.recall_list.itemDoubleClicked.connect(self._paste_recalled_item)
-        layout.addWidget(self.recall_list)
 
         prompt_row = QHBoxLayout()
         prompt_row.addWidget(QLabel('回复风格提示词:'))
         self.prompt_combo = QComboBox(self)
-        default_prompt = (self.settings.get('ai_system_prompt') or '').strip() or DEFAULT_SYSTEM_PROMPT
+        default_prompt = resolve_system_prompt(self.settings.get('ai_system_prompt'))
         self.prompt_combo.addItem('默认提示词（设置）', default_prompt)
         for name, tpl in AI_PROMPT_TEMPLATES:
             self.prompt_combo.addItem(name, tpl)
@@ -226,17 +217,6 @@ class AIReplyDialog(QDialog):
         bottom_row.addWidget(close_btn)
         layout.addLayout(bottom_row)
 
-        self._recalled = []
-
-    def _refresh_recalled(self):
-        top_k = int(self.settings.get('ai_top_k', 5) or 5)
-        self._recalled = recall_relevant_entries(
-            self.query_edit.toPlainText(), self.data, self.group_order, top_k=top_k,
-        )
-        self.recall_list.clear()
-        for item in self._recalled:
-            self.recall_list.addItem(f"[{item['group']}] {item['preview']}")
-
     def _on_prompt_template_changed(self):
         prompt = self.prompt_combo.currentData() or DEFAULT_SYSTEM_PROMPT
         self.prompt_edit.setPlainText(prompt)
@@ -252,31 +232,36 @@ class AIReplyDialog(QDialog):
         if not query:
             QMessageBox.warning(self, '提示', '请先输入客户问题。')
             return
-        if self._worker and self._worker.isRunning():
+        if self._worker is not None:
             return
         try:
             api_key = read_api_key(self.settings)
         except CredentialError as error:
             QMessageBox.warning(self, 'API Key 无法读取', str(error))
             return
-        self._refresh_recalled()
-        active_prompt = self.prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT
-        messages = build_chat_messages(
-            query, self._recalled, active_prompt,
-        )
+        messages = build_chat_messages(query, self.prompt_edit.toPlainText())
         self.generate_btn.setEnabled(False)
         self.status_label.setText('正在调用模型生成建议，请稍候…')
-        self._worker = AIReplyWorker(
+        app = QApplication.instance()
+        worker = self._worker = AIReplyWorker(
             (self.settings.get('ai_base_url') or '').strip() or AI_BASE_URL_DEFAULT,
             api_key,
             (self.settings.get('ai_model') or '').strip() or AI_MODEL_DEFAULT,
             messages,
-            self,
+            app,
         )
-        self._worker.finished_reply.connect(self._on_worker_finished)
-        self._worker.start()
+        worker.finished_reply.connect(self._on_worker_finished)
+        worker.finished.connect(self._clear_worker)
+        worker.finished.connect(worker.deleteLater)
+        app.aboutToQuit.connect(worker.wait_for_shutdown)
+        worker.start()
+
+    def _clear_worker(self):
+        self._worker = None
 
     def _on_worker_finished(self, reply, err):
+        if not self.isVisible():
+            return
         self.generate_btn.setEnabled(True)
         if err:
             self.status_label.setText(f'生成失败：{err}')
@@ -284,14 +269,6 @@ class AIReplyDialog(QDialog):
             return
         self.reply_edit.setPlainText(reply)
         self.status_label.setText('已生成建议回复，请核对后粘贴。')
-
-    def _paste_recalled_item(self, list_item):
-        row = self.recall_list.row(list_item)
-        if 0 <= row < len(self._recalled):
-            rec = self._recalled[row]
-            entry = self.data.get(rec['group'], [])[rec['index']]
-            html = entry.get('html_content', '')
-            self._paste_to_target(html)
 
     def _paste_generated(self):
         text = self.reply_edit.toPlainText().strip()

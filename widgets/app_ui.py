@@ -11,6 +11,8 @@ from widgets.theme import apply_theme, current_theme_colors
 
 
 def configure_application_ui(app):
+    # 主窗口可隐藏到托盘，退出由托盘菜单处理。
+    app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(get_default_icon())
     translator = QTranslator(app)
     translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)

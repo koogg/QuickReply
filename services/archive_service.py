@@ -211,6 +211,26 @@ def list_backup_files(backup_dir):
     return items
 
 
+def trash_backup_file(backup_dir, name):
+    """将备份根目录中的单个 JSON 移入已删除目录，保留同名旧文件。"""
+    if Path(name).name != name or Path(name).suffix.lower() != '.json':
+        raise DataValidationError('请选择备份目录中的 JSON 文件')
+    backup_path = Path(backup_dir).absolute()
+    root = backup_path.resolve(strict=True)
+    if root != backup_path.parent.resolve(strict=True) / backup_path.name:
+        raise DataValidationError('备份目录指向其他位置')
+    source = root / name
+    if source.resolve(strict=True) != source or not source.is_file():
+        raise DataValidationError('请选择备份目录中的普通 JSON 文件')
+    trash = root / '已删除'
+    trash.mkdir(exist_ok=True)
+    if trash.resolve(strict=True) != trash:
+        raise DataValidationError('已删除备份目录指向其他位置')
+    if os.path.lexists(trash / name):
+        trash = Path(tempfile.mkdtemp(prefix='备份_', dir=trash))
+    return source.rename(trash / name)
+
+
 def list_trash_files(trash_dir):
     """列出 media_trash 目录中可还原的文件条目。"""
     if not os.path.isdir(trash_dir):

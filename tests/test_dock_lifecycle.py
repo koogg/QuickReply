@@ -18,6 +18,58 @@ class DockTestWindow(KefuHelperApp):
         self._setup_tray()
 
 
+def test_dock_ai_opens_existing_dialog_above_right_panel(qapp, monkeypatch):
+    import win32con
+    import win32gui
+    from PyQt6.QtCore import Qt
+    from widgets.search_widget import FloatingSearchWidget
+    from widgets.stats_ai_dialogs import AIReplyDialog
+    from widgets import stats_ai_dialogs
+
+    if qapp.platformName() != 'windows':
+        pytest.skip('需要 Windows 原生窗口层级')
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    monkeypatch.setattr(stats_ai_dialogs, '_external_window_title', lambda hwnd: '测试聊天' if hwnd == 10 else '')
+    opened = []
+
+    def open_dialog(dialog):
+        dialog.show()
+        assert dialog.isVisible()
+        dock_hwnd = int(dock.winId())
+        assert not win32gui.GetWindowLong(dock_hwnd, win32con.GWL_EXSTYLE) & win32con.WS_EX_TOPMOST
+        z_order = []
+        win32gui.EnumWindows(lambda hwnd, _: z_order.append(hwnd) or True, None)
+        assert z_order.index(int(dialog.winId())) < z_order.index(dock_hwnd)
+        opened.append((dialog.parentWidget(), dialog.target_hwnd, dialog.target_focus_hwnd))
+        dialog.reject()
+
+    monkeypatch.setattr(AIReplyDialog, 'exec', open_dialog)
+    window = DockTestWindow()
+    window.settings.update(dock_position='右侧', dock_width=120)
+    window._ai_paste_target = None
+    dock = window.floating_search = FloatingSearchWidget(window)
+    dock.show()
+    qapp.processEvents()
+    assert not dock.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+    dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd = 10, 11
+    layout = dock.right_header_widget.layout()
+    assert layout.indexOf(dock.ai_btn) + 1 == layout.indexOf(dock.pin_btn)
+    assert dock.ai_btn.isVisible() and not dock.ai_btn.icon().isNull()
+    assert dock.ai_btn.geometry().right() < dock.pin_btn.geometry().left()
+    assert dock.right_header_widget.rect().contains(dock.pin_btn.geometry())
+    dock.ai_btn.click()
+    assert opened == [(dock, 10, 11)] and not window.isVisible()
+    assert not qapp.quitOnLastWindowClosed()
+    assert dock.isVisible() and dock.position_timer.isActive()
+    dock.set_orientation('底部')
+    assert not dock.ai_btn.isVisible()
+    dock.stop_dock()
+    dock.deleteLater()
+    window.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def test_tray_menu_toggles_main_window_and_restores_minimized(qapp, monkeypatch):
     monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
     window = DockTestWindow()
@@ -311,6 +363,49 @@ def test_own_window_does_not_replace_external_target(qapp, monkeypatch):
     assert (widget.last_tracked_hwnd, widget.last_tracked_focus_hwnd) == (99, 100)
 
 
+def test_dock_raises_once_when_chat_returns_to_foreground(qapp, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    import widgets.search_widget as search
+
+    foreground = 0
+    modal = None
+    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+        GetForegroundWindow=lambda: foreground,
+        IsWindow=lambda hwnd: bool(hwnd), IsWindowVisible=lambda hwnd: True, IsIconic=lambda hwnd: False,
+    ))
+    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *_: False)
+    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId',
+                        lambda hwnd: (1, os.getpid() if hwnd == 5 else os.getpid() + 1))
+    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
+    monkeypatch.setattr(search, 'QApplication', SimpleNamespace(activeModalWidget=lambda: modal))
+    raised = []
+    monkeypatch.setattr(search.FloatingSearchWidget, 'raise_', lambda self: raised.append(foreground))
+
+    dock = search.FloatingSearchWidget()
+    dock.show()
+    dock.pin_btn.setChecked(True)
+    foreground = 99
+    dock.update_position()
+    dock.update_position()
+    assert raised == [99]
+
+    modal = dock
+    dock.update_position()
+    assert raised == [99]
+    modal = None
+    foreground = 5
+    dock.update_position()
+    assert raised == [99] and dock.last_tracked_focus_hwnd == 100
+    foreground = 99
+    dock.update_position()
+    dock.update_position()
+    assert raised == [99, 99]
+    dock.stop_dock()
+    dock.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 @pytest.mark.parametrize('invalid_state', ['closed', 'hidden', 'minimized'])
 def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypatch, invalid_state):
     from types import SimpleNamespace
@@ -335,7 +430,6 @@ def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypat
 
     dock = search.FloatingSearchWidget(window)
     dock.show()
-    dock.pin_btn.setChecked(True)
     dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd = 99, 100
     foreground = 10
     dock.update_position()
@@ -349,6 +443,7 @@ def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypat
     foreground = 77
     dock.update_position()
     assert not dock.isVisible() and dock.last_tracked_hwnd is None
+    dock.pin_btn.setChecked(True)
     foreground = 101
     dock.update_position()
     assert dock.isVisible() and dock.position_timer.isActive()
@@ -358,7 +453,73 @@ def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypat
     window.deleteLater()
 
 
-def test_native_minimize_hides_dock_when_no_other_target_is_foreground(qapp, monkeypatch):
+def test_pin_keeps_dock_visible_and_unlocked_handle_can_move_it(qapp, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QPoint, QPointF, Qt
+    from PyQt6.QtGui import QMouseEvent
+    import widgets.search_widget as search
+
+    foreground = 0
+    minimized = False
+    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+        GetForegroundWindow=lambda: foreground,
+        IsWindow=lambda hwnd: bool(hwnd), IsWindowVisible=lambda hwnd: True,
+        IsIconic=lambda hwnd: hwnd == 99 and minimized,
+    ))
+    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *_: False)
+    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda _: (1, os.getpid() + 1))
+    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
+    dock = search.FloatingSearchWidget()
+    dock.show()
+    original = dock.screen().availableGeometry().topLeft() + QPoint(10, 10)
+    dock.move(original)
+    unlocked = dock.pin_btn.icon().cacheKey()
+    dock.pin_btn.click()
+    locked = dock.pin_btn.icon().cacheKey()
+    assert unlocked != locked and '已固定' in dock.pin_btn.toolTip()
+
+    foreground = 99
+    dock.update_position()
+    assert dock.last_tracked_focus_hwnd == 100
+    minimized = True
+    dock.update_position()
+    assert dock.isVisible() and dock.pos() == original
+    assert dock.pin_btn.isChecked() and dock.pin_btn.icon().cacheKey() == locked
+    assert (dock.last_tracked_hwnd, dock.last_tracked_focus_hwnd) == (None, None)
+
+    def drag():
+        grip = dock.move_handle
+        start = grip.mapToGlobal(grip.rect().center())
+        end = start + QPoint(40, 30)
+        left = Qt.MouseButton.LeftButton
+        no_button = Qt.MouseButton.NoButton
+        for kind, position, button, buttons in (
+            (QEvent.Type.MouseButtonPress, start, left, left),
+            (QEvent.Type.MouseMove, end, no_button, left),
+            (QEvent.Type.MouseButtonRelease, end, left, no_button),
+        ):
+            event = QMouseEvent(kind, QPointF(grip.mapFromGlobal(position)), QPointF(position),
+                                button, buttons, Qt.KeyboardModifier.NoModifier)
+            qapp.sendEvent(grip, event)
+
+    drag()
+    assert dock.pos() == original
+    dock.pin_btn.click()
+    assert dock.pin_btn.icon().cacheKey() == unlocked
+    drag()
+    assert dock.pos() == original + QPoint(40, 30)
+    dock.pin_btn.click()
+    minimized = False
+    dock.update_position()
+    assert dock.pos() == original + QPoint(40, 30) and dock.last_tracked_focus_hwnd == 100
+    dock.stop_dock()
+    dock.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.mark.parametrize('pinned', [False, True])
+def test_native_minimize_clears_target_and_keeps_only_pinned_dock(qapp, monkeypatch, pinned):
     from PyQt6.QtWidgets import QWidget
     import widgets.search_widget as search
 
@@ -370,6 +531,7 @@ def test_native_minimize_hides_dock_when_no_other_target_is_foreground(qapp, mon
     dock = search.FloatingSearchWidget()
     dock.show()
     assert dock._orientation == '右侧'
+    dock.pin_btn.setChecked(pinned)
     hwnd = int(target.winId())
     dock.last_tracked_hwnd = hwnd
     qapp.processEvents()
@@ -379,7 +541,8 @@ def test_native_minimize_hides_dock_when_no_other_target_is_foreground(qapp, mon
     qapp.processEvents()
     dock.update_position()
     assert search.win32gui.IsIconic(hwnd)
-    assert not dock.isVisible() and dock.last_tracked_hwnd is None
+    assert dock.isVisible() == pinned and dock.last_tracked_hwnd is None
+    assert dock.pin_btn.isChecked() == pinned
     assert dock.position_timer.isActive()
     dock.stop_dock()
     target.close()

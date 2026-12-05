@@ -221,9 +221,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.del_entry_btn = self._tool_button(entry_btn_layout, '−', '删除选中话术', self.delete_selected_entries)
         self.move_up_btn = self._tool_button(entry_btn_layout, '↑', '上移同组选中话术', lambda: self._move_entry(-1))
         self.move_down_btn = self._tool_button(entry_btn_layout, '↓', '下移同组选中话术', lambda: self._move_entry(1))
-        self.entry_actions_btn = self._tool_button(
-            entry_btn_layout, '⋯', '话术操作与快捷短语', self._show_entry_actions,
-        )
         entry_btn_layout.addStretch()
         self.ai_btn = self._tool_button(entry_btn_layout, toolbar_icon('ai'), 'AI 辅助回复', self.open_ai_reply_dialog)
         # 设置入口（含导出/导入/清理）
@@ -322,7 +319,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             self.floating_search.set_orientation(
                 self.settings.get('dock_position', SETTINGS_DOCK_POSITION_DEFAULT))
             self.floating_search.show()
-            self.floating_search.raise_()
         else:
             if self.floating_search:
                 self.floating_search.stop_dock()
@@ -689,9 +685,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
                 self.entry_list.setCurrentItem(item)
         self._entry_actions_menu(self.entry_list.mapToGlobal(pos))
 
-    def _show_entry_actions(self):
-        self._entry_actions_menu(self.entry_actions_btn.mapToGlobal(self.entry_actions_btn.rect().bottomLeft()))
-
     def _entry_actions_menu(self, pos):
         positions = self._selected_entry_positions()
         selected = [(group, index) for group, indices in positions.items() for index in sorted(indices)]
@@ -875,16 +868,16 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         dialog.exec()
         dialog.deleteLater()
 
-    def open_ai_reply_dialog(self):
+    def open_ai_reply_dialog(self, *, parent=None):
         target_hwnd = getattr(self.floating_search, 'last_tracked_hwnd', None)
         target_focus = getattr(self.floating_search, 'last_tracked_focus_hwnd', None)
         dialog = AIReplyDialog(
-            self.data, self.group_order, self.settings,
+            self.settings,
             on_paste_text=self._do_paste_text,
             target_hwnd=target_hwnd,
             target_focus_hwnd=target_focus,
             remembered_target=self._ai_paste_target,
-            parent=self,
+            parent=parent or self,
         )
         dialog.exec()
         self._ai_paste_target = dialog.remembered_target

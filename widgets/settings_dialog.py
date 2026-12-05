@@ -13,7 +13,7 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT
+from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
 from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
 from services.process_matcher import normalize_process_list
 from widgets.hotkey_edit import HotkeyLineEdit
@@ -225,7 +225,7 @@ class SettingsDialog(QDialog):
 
         # ---- AI 辅助（自带模型） -----------------------------------------
         ai_box, ai_inner = _section('AI 辅助回复（自带模型，可选）')
-        self.ai_enabled_check = QCheckBox('启用 AI 辅助回复（本地先召回话术 + 自带 OpenAI 兼容模型）')
+        self.ai_enabled_check = QCheckBox('启用 AI 辅助回复（自带 OpenAI 兼容模型）')
         self.ai_enabled_check.setChecked(self.settings.get('ai_enabled', False))
         self.ai_enabled_check.toggled.connect(self._on_ai_enabled_changed)
         ai_inner.addRow(self.ai_enabled_check)
@@ -253,16 +253,11 @@ class SettingsDialog(QDialog):
             self.ai_key_edit.setToolTip(str(error))
         self._initial_api_key = self.ai_key_edit.text()
         ai_layout.addRow('API Key', self.ai_key_edit)
-        self.ai_top_k_spin = QSpinBox()
-        self.ai_top_k_spin.setRange(1, 15)
-        self.ai_top_k_spin.setValue(int(self.settings.get('ai_top_k', 5) or 5))
-        self.ai_top_k_spin.setSuffix(' 条')
-        ai_layout.addRow('参考条数', self.ai_top_k_spin)
         self.ai_template_combo = QComboBox()
         for name, tpl in AI_PROMPT_TEMPLATES:
             self.ai_template_combo.addItem(name, tpl)
         self.ai_template_combo.addItem('自定义提示词', '__custom__')
-        current_prompt = (self.settings.get('ai_system_prompt') or '').strip() or DEFAULT_SYSTEM_PROMPT
+        current_prompt = resolve_system_prompt(self.settings.get('ai_system_prompt'))
         tpl_idx = self.ai_template_combo.findData(current_prompt)
         if tpl_idx >= 0:
             self.ai_template_combo.setCurrentIndex(tpl_idx)
@@ -414,7 +409,6 @@ class SettingsDialog(QDialog):
             'ai_enabled': self.ai_enabled_check.isChecked(),
             'ai_base_url': self.ai_base_url_edit.text().strip() or AI_BASE_URL_DEFAULT,
             'ai_model': self.ai_model_edit.text().strip() or AI_MODEL_DEFAULT,
-            'ai_top_k': self.ai_top_k_spin.value(),
             'ai_system_prompt': self.ai_prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
         }
         if self.ai_key_edit.text() != self._initial_api_key:

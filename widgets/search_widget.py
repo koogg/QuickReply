@@ -45,14 +45,16 @@ class FloatingSearchWidget(QWidget):
     RESIZE_MARGIN = 7
 
     def __init__(self, parent_app=None):
-        super().__init__(None, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowIcon(toolbar_icon('search'))
         self.parent_app = parent_app
         self.last_tracked_hwnd = None
         self.last_tracked_focus_hwnd = None
+        self._foreground_target = None
         self._orientation = None
         self._standby_hidden = False
+        self._move_offset = None
         self.init_ui()
 
         self.position_timer = QTimer(self)
@@ -67,6 +69,22 @@ class FloatingSearchWidget(QWidget):
         icon = toolbar_icon('search')
         self.setWindowIcon(icon)
         self.search_action.setIcon(icon)
+        self.ai_btn.setIcon(toolbar_icon('ai'))
+        self.move_handle.setPixmap(toolbar_icon('dock-grip').pixmap(12, 12))
+        self._update_pin_icon(self.pin_btn.isChecked())
+
+    def _update_pin_icon(self, pinned):
+        self.pin_btn.setIcon(toolbar_icon('dock-lock' if pinned else 'dock-unlock'))
+        label = '已固定位置，点击解锁' if pinned else '未固定，点击固定当前位置'
+        self.pin_btn.setToolTip(label)
+        self.pin_btn.setAccessibleName(label)
+
+    def _on_pin_changed(self, pinned):
+        self._update_pin_icon(pinned)
+        self.move_handle.setCursor(Qt.CursorShape.ArrowCursor if pinned else Qt.CursorShape.OpenHandCursor)
+        self.move_handle.setToolTip('请先解锁再拖动' if pinned else '按住并拖动吸附窗口')
+        if not pinned:
+            self._manual_position = True
 
     def init_ui(self):
 
@@ -76,15 +94,39 @@ class FloatingSearchWidget(QWidget):
 
         self.right_header_widget = QWidget(self)
         header_layout = QHBoxLayout(self.right_header_widget)
-        header_layout.setContentsMargins(4, 4, 4, 2)
-        header_layout.setSpacing(4)
+        header_layout.setContentsMargins(2, 4, 2, 2)
+        header_layout.setSpacing(3)
+        self.move_handle = QLabel(self.right_header_widget)
+        self.move_handle.setPixmap(toolbar_icon('dock-grip').pixmap(12, 12))
+        self.move_handle.setFixedWidth(12)
+        self.move_handle.setAccessibleName('拖动吸附窗口')
+        self.move_handle.installEventFilter(self)
+        header_layout.addWidget(self.move_handle)
         self.group_combo = QComboBox(self.right_header_widget)
+        self.group_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.group_combo.setMinimumContentsLength(1)
+        self.group_combo.setMinimumWidth(24)
         self.group_combo.currentIndexChanged.connect(self._on_group_filter_changed)
         header_layout.addWidget(self.group_combo, 1)
-        self.pin_btn = QPushButton('📌', self.right_header_widget)
+        self.ai_btn = QPushButton(toolbar_icon('ai'), '', self.right_header_widget)
+        self.ai_btn.setFixedSize(26, 24)
+        self.ai_btn.setIconSize(QSize(16, 16))
+        self.ai_btn.setAccessibleName('AI 辅助回复')
+        self.ai_btn.setToolTip('AI 辅助回复')
+        open_ai_reply = getattr(self.parent_app, 'open_ai_reply_dialog', None)
+        if callable(open_ai_reply):
+            self.ai_btn.clicked.connect(lambda: open_ai_reply(parent=self))
+        else:
+            self.ai_btn.setEnabled(False)
+        header_layout.addWidget(self.ai_btn)
+        self.pin_btn = QPushButton(self.right_header_widget)
+        self.pin_btn.setObjectName('dockPinButton')
         self.pin_btn.setCheckable(True)
         self.pin_btn.setFixedSize(26, 24)
-        self.pin_btn.setToolTip('固定当前位置，不随聊天窗口移动')
+        self.pin_btn.setIconSize(QSize(16, 16))
+        self.pin_btn.toggled.connect(self._on_pin_changed)
+        self._on_pin_changed(False)
+        self._manual_position = False
         header_layout.addWidget(self.pin_btn)
         self.right_header_widget.hide()
         self.main_layout.addWidget(self.right_header_widget)
@@ -120,7 +162,7 @@ class FloatingSearchWidget(QWidget):
         self.result_list.setAccessibleDescription('点击话术填入输入框，Ctrl+Enter 直接发送')
         self._result_viewport = self.result_list.viewport()
         self.direct_send_button = QPushButton('发送', self._result_viewport)
-        self.direct_send_button.setObjectName('primaryButton')
+        self.direct_send_button.setObjectName('directSendButton')
         self.direct_send_button.setToolTip('填入聊天输入框并按回车发送（Ctrl+Enter）')
         self.direct_send_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.direct_send_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -255,6 +297,10 @@ class FloatingSearchWidget(QWidget):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self._foreground_target = None
+        if self._move_offset is not None:
+            self._move_offset = None
+            self.move_handle.setCursor(Qt.CursorShape.OpenHandCursor)
         self._hide_result_send_button()
         if not self._standby_hidden:
             self.position_timer.stop()
@@ -274,15 +320,21 @@ class FloatingSearchWidget(QWidget):
             return
         try:
             tracked = self.last_tracked_hwnd
+            pinned = self._orientation == '右侧' and self.pin_btn.isChecked()
             if tracked and not is_visible_window(tracked, win32gui):
                 self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
-                self._hide_until_target()
-            if self._resize_origin:
+                if not pinned:
+                    self._hide_until_target()
+            if self._resize_origin or self._move_offset is not None:
+                return
+            if QApplication.activeModalWidget() is not None:
+                self._foreground_target = None
                 return
             hwnd = win32gui.GetForegroundWindow()
             if (not is_visible_window(hwnd, win32gui)
                     or is_shell_surface_window(hwnd, win32gui)
                     or win32process.GetWindowThreadProcessId(hwnd)[1] == os.getpid()):
+                self._foreground_target = None
                 if self._standby_hidden:
                     self._hide_until_target()
                 return
@@ -292,15 +344,24 @@ class FloatingSearchWidget(QWidget):
             if filter_mode != 'all':
                 proc_name = get_window_process_name(hwnd)
                 if not matches_process_filter(proc_name, filter_mode, settings.get('dock_target_processes', [])):
-                    self._hide_until_target()
+                    if pinned:
+                        self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
+                        self._foreground_target = None
+                    else:
+                        self._hide_until_target()
                     return
 
+            if hwnd != tracked:
+                self._manual_position = False
             self.last_tracked_hwnd = hwnd
             self.last_tracked_focus_hwnd = get_focused_window(hwnd, win32gui, windll.user32)
             if self._standby_hidden:
                 self.show()
                 self._standby_hidden = False
-            if self._orientation == '右侧' and self.pin_btn.isChecked():
+            if hwnd != self._foreground_target:
+                self._foreground_target = hwnd
+                self.raise_()
+            if self._orientation == '右侧' and (pinned or self._manual_position):
                 return
 
             rect = wintypes.RECT()
@@ -361,6 +422,7 @@ class FloatingSearchWidget(QWidget):
                 pass
 
     def _hide_until_target(self):
+        self._foreground_target = None
         if self.isVisible():
             self._standby_hidden = True
             self.hide()
@@ -482,6 +544,8 @@ class FloatingSearchWidget(QWidget):
             self.search_edit.setFocus()
 
     def eventFilter(self, obj, event):
+        if obj is getattr(self, 'move_handle', None) and self._handle_move_event(event):
+            return True
         if obj is getattr(self, '_result_viewport', None):
             if event.type() == QEvent.Type.MouseMove and not event.buttons():
                 self._show_result_send_button(event.position().toPoint())
@@ -512,6 +576,33 @@ class FloatingSearchWidget(QWidget):
                     return True
         return super().eventFilter(obj, event)
 
+    def _handle_move_event(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            if self.pin_btn.isChecked():
+                return False
+            self._move_offset = event.globalPosition().toPoint() - self.pos()
+            self.move_handle.setCursor(Qt.CursorShape.ClosedHandCursor)
+            return True
+        if self._move_offset is None:
+            return False
+        if kind == QEvent.Type.MouseMove:
+            cursor = event.globalPosition().toPoint()
+            position = cursor - self._move_offset
+            screen = QApplication.screenAt(cursor) or self.screen()
+            if screen:
+                bounds = screen.availableGeometry()
+                position.setX(max(bounds.left(), min(position.x(), bounds.right() + 1 - self.width())))
+                position.setY(max(bounds.top(), min(position.y(), bounds.bottom() + 1 - self.height())))
+            self.move(position)
+            self._manual_position = True
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._move_offset = None
+            self.move_handle.setCursor(Qt.CursorShape.OpenHandCursor)
+            return True
+        return False
+
     def _on_menu_selected(self):
         action = self.sender()
         if action:
@@ -538,12 +629,14 @@ class FloatingSearchWidget(QWidget):
                             auto_enter=auto_enter)
 
     def _send_position(self, group, idx, *, auto_enter=None):
+        if not self.last_tracked_hwnd:
+            return
         entries = self.parent_app.data.get(group, [])
         if 0 <= idx < len(entries):
             html = entries[idx].get('html_content', '')
             if hasattr(self.parent_app, 'record_entry_usage'):
                 self.parent_app.record_entry_usage(group, idx)
-            if html and self.last_tracked_hwnd:
+            if html:
                 paste_options = {} if auto_enter is None else {'auto_enter': auto_enter}
                 self.parent_app._do_paste_text(
                     html,

@@ -588,3 +588,39 @@ def test_reply_migration_can_share_and_import_without_personal_settings(tmp_path
     monkeypatch.setattr(receiver, '_ask_import_conflict_strategy', lambda _: IMPORT_CONFLICT_REPLACE)
     load(include_settings=True)
     assert receiver.settings == load_json_document('Date.json')['settings'] == {**local, 'theme': 'amber'}
+
+
+def test_delete_history_dialog_requires_confirmation_and_updates_the_list(qapp, tmp_path, monkeypatch):
+    from PyQt6.QtWidgets import QDialog, QListWidget, QMainWindow, QPushButton
+
+    class Manager(QMainWindow, data_manager.DataManagerMixin):
+        pass
+
+    backups = tmp_path / 'backup'
+    backups.mkdir()
+    selected = backups / 'selected.json'
+    selected.write_bytes(b'backup')
+    monkeypatch.setattr(data_manager, 'BACKUP_DIR', backups)
+    answers = iter([data_manager.QMessageBox.StandardButton.No, data_manager.QMessageBox.StandardButton.Yes])
+
+    def confirm(_parent, _title, message, _buttons, default):
+        assert selected.name in message
+        assert default == data_manager.QMessageBox.StandardButton.No
+        return next(answers)
+
+    def inspect(dialog):
+        listing = dialog.findChild(QListWidget)
+        buttons = {button.text(): button for button in dialog.findChildren(QPushButton)}
+        buttons['删除所选备份'].click()
+        assert listing.count() == 1 and selected.is_file()
+        buttons['删除所选备份'].click()
+        assert listing.count() == 0 and not selected.exists()
+        assert (backups / '已删除' / selected.name).read_bytes() == b'backup'
+        assert not buttons['删除所选备份'].isEnabled()
+        assert not buttons['恢复所选备份'].isEnabled()
+
+    monkeypatch.setattr(data_manager.QMessageBox, 'question', confirm)
+    monkeypatch.setattr(QDialog, 'exec', inspect)
+    window = Manager()
+    window.open_backup_restore_dialog()
+    window.deleteLater()

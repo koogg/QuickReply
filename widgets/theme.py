@@ -8,17 +8,17 @@ from PyQt6.QtWidgets import QDialog
 
 SEARCH_HINT = '搜索全部分组的话术或标签（多关键词用空格分隔）'
 
-CANVAS = '#f2f5fa'
+CANVAS = '#f1f4f8'
 SURFACE = '#fcfdff'
-TINT = '#e6edf8'
-SELECTED = '#d8e6fc'
-HOVER = '#edf3fd'
-BORDER = '#c7d3e4'
-FOCUS = '#3963ad'
-INK = '#202e43'
-MUTED = '#485a74'
-ACCENT = '#244f9f'
-DISABLED = '#6b7a90'
+TINT = '#e6edf5'
+SELECTED = '#d6e3f5'
+HOVER = '#edf2f9'
+BORDER = '#c8d4e2'
+FOCUS = '#42689a'
+INK = '#25364c'
+MUTED = '#4b5c74'
+ACCENT = '#315989'
+DISABLED = '#697a90'
 HIGHLIGHT_BG = '#ffe8ad'
 HIGHLIGHT_FG = '#46300c'
 
@@ -37,21 +37,27 @@ THEMES = {
         'DISABLED': DISABLED,
         'HIGHLIGHT_BG': HIGHLIGHT_BG,
         'HIGHLIGHT_FG': HIGHLIGHT_FG,
+        'SEND_BG': '#b4cff2',
+        'SEND_HOVER': '#c6ddfa',
+        'SEND_FG': '#1d3c61',
     },
     'dark': {
-        'CANVAS': '#141b27',
-        'SURFACE': '#1c2533',
-        'TINT': '#242f43',
-        'SELECTED': '#2d456c',
-        'HOVER': '#29354a',
-        'BORDER': '#394961',
-        'FOCUS': '#82aaff',
-        'INK': '#e9eff9',
-        'MUTED': '#a8b8ce',
-        'ACCENT': '#a8c4ff',
+        'CANVAS': '#151c2c',
+        'SURFACE': '#1c2639',
+        'TINT': '#232f46',
+        'SELECTED': '#2f4160',
+        'HOVER': '#27354c',
+        'BORDER': '#414f69',
+        'FOCUS': '#80d8d1',
+        'INK': '#edf1f9',
+        'MUTED': '#aabbd7',
+        'ACCENT': '#a9c0ed',
         'DISABLED': '#8696af',
         'HIGHLIGHT_BG': '#6c5025',
         'HIGHLIGHT_FG': '#ffebb5',
+        'SEND_BG': '#78cfc8',
+        'SEND_HOVER': '#99ded8',
+        'SEND_FG': '#102e34',
     },
     'lavender': {
         'CANVAS': '#f3f0fa',
@@ -84,19 +90,40 @@ THEMES = {
         'HIGHLIGHT_FG': '#3b3517',
     },
     'amber': {
-        'CANVAS': '#fbf4ea',
-        'SURFACE': '#fffdf9',
-        'TINT': '#f8e8d5',
-        'SELECTED': '#f6dec2',
-        'HOVER': '#fcf1e3',
-        'BORDER': '#e6ceb5',
-        'FOCUS': '#af683e',
-        'INK': '#402c22',
-        'MUTED': '#6e5548',
-        'ACCENT': '#9a431d',
+        'CANVAS': '#f6f1ea',
+        'SURFACE': '#fffcf7',
+        'TINT': '#f0e5d8',
+        'SELECTED': '#f0d7c4',
+        'HOVER': '#f8eee5',
+        'BORDER': '#ddc8b7',
+        'FOCUS': '#9b5b3c',
+        'INK': '#3e2e27',
+        'MUTED': '#6b5549',
+        'ACCENT': '#85492e',
         'DISABLED': '#806b60',
         'HIGHLIGHT_BG': '#ffe0a3',
         'HIGHLIGHT_FG': '#4b2c11',
+        'SEND_BG': '#9b5739',
+        'SEND_HOVER': '#87462d',
+        'SEND_FG': '#fff8ef',
+    },
+    'berry': {
+        'CANVAS': '#f9f0f3',
+        'SURFACE': '#fffafb',
+        'TINT': '#f3e4e9',
+        'SELECTED': '#f2d6e1',
+        'HOVER': '#f8eaf0',
+        'BORDER': '#dfc5cf',
+        'FOCUS': '#a0516c',
+        'INK': '#432c38',
+        'MUTED': '#71525f',
+        'ACCENT': '#8b3557',
+        'DISABLED': '#8a6c79',
+        'HIGHLIGHT_BG': '#ffe5a8',
+        'HIGHLIGHT_FG': '#4a2e14',
+        'SEND_BG': '#8b3557',
+        'SEND_HOVER': '#762645',
+        'SEND_FG': '#fff8fb',
     },
 }
 
@@ -106,6 +133,7 @@ THEME_LABELS = {
     'lavender': '雾紫',
     'teal': '松石绿',
     'amber': '暖橙',
+    'berry': '莓红',
 }
 
 _ACTIVE_THEME = 'light'
@@ -152,6 +180,13 @@ def build_stylesheet(colors, font_size=None):
     }}
     QPushButton:pressed, QPushButton:checked, QPushButton#primaryButton:enabled:hover,
     QPushButton:default:enabled:hover {{ background: {c['SELECTED']}; }}
+    QPushButton#dockPinButton:checked {{ background: {c['SELECTED']}; border-color: {c['FOCUS']}; }}
+    QPushButton#directSendButton:enabled {{
+        background: {c.get('SEND_BG', c['TINT'])}; color: {c.get('SEND_FG', c['ACCENT'])}; border-color: {c['FOCUS']};
+    }}
+    QPushButton#directSendButton:enabled:hover, QPushButton#directSendButton:enabled:pressed {{
+        background: {c.get('SEND_HOVER', c['SELECTED'])};
+    }}
     QPushButton:disabled {{ background: {c['CANVAS']}; color: {c['DISABLED']}; border-color: {c['BORDER']}; }}
     QLineEdit, QTextEdit, QPlainTextEdit, QListWidget, QComboBox, QAbstractSpinBox {{
         background: {c['SURFACE']}; color: {c['INK']}; border: 1px solid {c['BORDER']}; border-radius: 4px;

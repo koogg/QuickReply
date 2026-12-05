@@ -8,8 +8,8 @@ from services.ai_assistant import (
     AI_PROMPT_TEMPLATES,
     DEFAULT_SYSTEM_PROMPT,
     build_chat_messages,
-    recall_relevant_entries,
     request_ai_reply,
+    resolve_system_prompt,
 )
 from services.stats_service import clear_usage_stats, record_daily_send, summarize_usage
 from services.ai_credentials import strip_credentials
@@ -54,17 +54,12 @@ def test_daily_stats_summary_and_clear():
     ('https://api.example.com/v1', 'demo-model'),
     ('https://api.deepseek.com', 'deepseek-flash'),
 ])
-def test_local_recall_and_mocked_ai_request(base_url, model):
-    data = {
-        '物流': [
-            {'title': '发货时效', 'html_content': '<p>付款后48小时内发出顺丰快递</p>', 'tags': ['发货', '快递'], 'pinned': True},
-            {'title': '退货流程', 'html_content': '<p>7天无理由退货</p>', 'tags': ['售后']},
-        ]
-    }
-    recalled = recall_relevant_entries('什么时候发货 发什么快递', data, ['物流'], top_k=2)
-    assert recalled[0]['preview'] == '发货时效'
-    messages = build_chat_messages('什么时候发货', recalled)
-    assert '付款后48小时内发出顺丰快递' in messages[1]['content']
+def test_mocked_ai_request_sends_only_prompt_and_question(base_url, model):
+    messages = build_chat_messages(' 什么时候发货？ ')
+    assert messages == [
+        {'role': 'system', 'content': DEFAULT_SYSTEM_PROMPT},
+        {'role': 'user', 'content': '什么时候发货？'},
+    ]
 
     class FakeResp:
         def __init__(self, body):
@@ -85,6 +80,7 @@ def test_local_recall_and_mocked_ai_request(base_url, model):
         seen['url'] = req.full_url
         seen['auth'] = req.get_header('Authorization')
         seen['model'] = json.loads(req.data)['model']
+        assert json.loads(req.data)['messages'] == messages
         return FakeResp(json.dumps({'choices': [{'message': {'content': '亲，48小时内发顺丰哦~'}}]}))
 
     reply, err = request_ai_reply(
@@ -100,6 +96,8 @@ def test_local_recall_and_mocked_ai_request(base_url, model):
 
 
 def test_export_sanitizes_api_key_and_dialogs_render(qapp):
+    from PyQt6.QtWidgets import QListWidget
+
     sanitized = strip_credentials({
         'theme': 'dark',
         'ai_api_key': 'sk-must-not-export',
@@ -112,9 +110,8 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     assert stats_dlg.summary_labels['total_sends'].text() == '2'
     stats_dlg.deleteLater()
 
-    ai_dlg = AIReplyDialog(data, ['售前'], {'ai_enabled': False}, lambda *a, **kw: None)
-    ai_dlg.query_edit.setPlainText('什么时候发货')
-    assert ai_dlg.recall_list.count() == 1
+    ai_dlg = AIReplyDialog({'ai_enabled': False}, lambda *a, **kw: None)
+    assert ai_dlg.findChild(QListWidget) is None
     assert ai_dlg.prompt_edit.toPlainText() == DEFAULT_SYSTEM_PROMPT
     assert ai_dlg.prompt_combo.count() == 1 + len(AI_PROMPT_TEMPLATES)
     ai_dlg.prompt_combo.setCurrentIndex(2)
@@ -126,6 +123,16 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     settings_dlg.ai_template_combo.setCurrentIndex(2)
     assert settings_dlg.get_settings()['ai_system_prompt'] == AI_PROMPT_TEMPLATES[2][1]
     settings_dlg.deleteLater()
+
+
+def test_legacy_builtin_prompt_updates_and_custom_prompt_stays():
+    old_default = (
+        '你是一名专业、热情的电商客服。请优先依据【本地话术库参考】回答客户问题；'
+        '语气亲切自然、条理清晰、控制在2~4句话内；如涉及未给出的价格、库存或特殊承诺，'
+        '请提示需要人工核实，不要编造信息。'
+    )
+    assert resolve_system_prompt(old_default) == DEFAULT_SYSTEM_PROMPT
+    assert resolve_system_prompt(old_default + '请使用敬语。') == old_default + '请使用敬语。'
 
 
 @pytest.mark.parametrize('stored, expected', [
@@ -148,7 +155,7 @@ def test_ai_model_defaults_in_settings_and_generation(qapp, monkeypatch, stored,
     worker = Mock()
     monkeypatch.setattr('widgets.stats_ai_dialogs.AIReplyWorker', worker)
     monkeypatch.setattr('widgets.stats_ai_dialogs.read_api_key', lambda _: 'test-key')
-    reply_dialog = AIReplyDialog({}, [], settings, lambda *args, **kwargs: None)
+    reply_dialog = AIReplyDialog(settings, lambda *args, **kwargs: None)
     reply_dialog.query_edit.setPlainText('测试问题')
     reply_dialog._generate_reply()
     base_url, api_key, model, _, _ = worker.call_args.args
@@ -165,7 +172,7 @@ def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypa
     from PyQt6.QtWidgets import QDialog
 
     calls = []
-    dialog = AIReplyDialog({}, [], {'send_mode': 'paste_and_enter'},
+    dialog = AIReplyDialog({'send_mode': 'paste_and_enter'},
                            lambda html, **options: calls.append((html, options)))
     dialog.reply_edit.setPlainText('您好 <客户>\n第二行[分段]')
     dialog.show()
@@ -192,6 +199,43 @@ def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypa
         'target_hwnd': 21, 'target_focus_hwnd': 22,
         'auto_enter': False, 'normalize_legacy_breaks': False,
     })]
+
+
+def test_closing_ai_dialog_during_request_keeps_thread_alive_until_completion(qapp, monkeypatch):
+    import sys
+    from threading import Event
+    from PyQt6 import sip
+    from PyQt6.QtCore import QEvent
+
+    release_request = Event()
+
+    def reply(*args):
+        release_request.wait(4)
+        return '模拟回复', ''
+
+    monkeypatch.setattr('services.ai_assistant.request_ai_reply', reply)
+    monkeypatch.setattr('widgets.stats_ai_dialogs.read_api_key', lambda _: 'test-key')
+    dialog = AIReplyDialog({'ai_enabled': True}, lambda *args, **kwargs: None)
+    dialog.show()
+    dialog.query_edit.setPlainText('测试问题')
+    dialog.generate_btn.click()
+    worker = dialog._worker
+    try:
+        dialog.close()
+        dialog.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert sip.isdeleted(dialog)
+        assert worker.parent() is qapp and worker.isRunning()
+    finally:
+        release_request.set()
+        assert worker.wait(4000)
+        qapp.processEvents()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert sip.isdeleted(worker)
+    errors = []
+    monkeypatch.setattr(sys, 'excepthook', lambda _, error, __: errors.append(error))
+    qapp.aboutToQuit.emit()
+    assert not errors
 
 
 def test_ai_paste_keeps_legacy_marker_as_literal_text():
@@ -248,7 +292,7 @@ def test_ai_remembers_selected_window_between_dialogs(qapp, monkeypatch):
 
 def test_ai_copies_plain_draft_without_a_target(qapp):
     clipboard = qapp.clipboard()
-    dialog = AIReplyDialog({}, [], {}, lambda *a, **kw: None)
+    dialog = AIReplyDialog({}, lambda *a, **kw: None)
     assert not dialog.copy_btn.isEnabled()
     dialog.reply_edit.setPlainText('  您好 <客户>\n第二行')
     assert dialog.copy_btn.isEnabled()
