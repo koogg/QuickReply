@@ -1,10 +1,10 @@
 from html import escape
 
-from PyQt6.QtCore import Qt, QSize, QRect
+from PyQt6.QtCore import Qt, QSize, QRect, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
 
 from widgets.theme import current_theme_colors
-from PyQt6.QtWidgets import QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
+from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 from utils import get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview
 
 
@@ -20,7 +20,7 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
     marked = color and QColor.isValidColorName(color) and (tags or title)
     visible_preview = preview
     if marked:
-        label = next((tag for tag in tags if _find_highlight_spans(tag, terms)), tags[0]) if tags else preview
+        label = next((tag for tag in tags if _find_highlight_spans(tag, terms)), tags[0]) if tags else title
         suffix = f' +{len(tags) - 1}' if len(tags) > 1 else ''
         body = plain if preview_length is None else truncate_preview(plain, preview_length)
         item.setData(EntryDelegate.MARK_LABEL, (label, suffix))
@@ -135,15 +135,17 @@ class EntryDelegate(QStyledItemDelegate):
     BODY_PREVIEW = Qt.ItemDataRole.UserRole + 12
 
     @staticmethod
-    def _draw_mark_badge(painter, line, font, label, suffix, color, terms, has_body):
-        metrics = QFontMetrics(font)
+    def _mark_badge_geometry(line, metrics, label, suffix, has_body):
         available = line.width() // 2 if has_body else line.width()
         room = available - metrics.horizontalAdvance(suffix) - 12
         if room < metrics.horizontalAdvance('…'):
-            return False
+            return QRect(), ''
         text = metrics.elidedText(label, Qt.TextElideMode.ElideRight, room)
         width = metrics.horizontalAdvance(text + suffix) + 12
-        badge = QRect(line.left(), line.top(), width, line.height())
+        return QRect(line.left(), line.top(), width, line.height()), text
+
+    @staticmethod
+    def _draw_mark_badge(painter, badge, font, text, suffix, color, terms):
         channels = (color.redF(), color.greenF(), color.blueF())
         linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
         luminance = sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
@@ -158,8 +160,6 @@ class EntryDelegate(QStyledItemDelegate):
         painter.setPen(QColor('#000000' if luminance > 0.179 else '#ffffff'))
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text + suffix)
         painter.restore()
-        line.setLeft(badge.right() + 7)
-        return True
 
     @staticmethod
     def _draw_tag_badge(painter, line, font, tags, colors, terms, has_details):
@@ -192,6 +192,31 @@ class EntryDelegate(QStyledItemDelegate):
         width = 0 if self.fit_width else super().sizeHint(option, index).width()
         return QSize(width, option.fontMetrics.height() * lines + 10)
 
+    def _first_line(self, area, metrics, index):
+        line = QRect(area)
+        if index.data(self.DETAILS) or index.data(self.TAGS):
+            line.setHeight(metrics.height() + (2 if index.data(self.MARK_LABEL) else 0))
+        prefix_rect, pin_rect = QRect(), QRect()
+        if self.numbered:
+            width = max(metrics.horizontalAdvance(f'{n}. ') for n in range(1, 10))
+            prefix_rect = QRect(line.left(), line.top(), width, line.height())
+            line.setLeft(line.left() + width)
+        if index.data(self.PINNED):
+            width = metrics.horizontalAdvance(' ★')
+            pin_rect = QRect(line.right() - width + 1, line.top(), width, line.height())
+            line.setRight(pin_rect.left() - 1)
+        return line, prefix_rect, pin_rect
+
+    def label_at(self, option, index, point):
+        mark_label = index.data(self.MARK_LABEL)
+        if not mark_label:
+            return ''
+        area = option.rect.adjusted(10, 4, -8 - self.trailing_width, -4)
+        line, _, _ = self._first_line(area, option.fontMetrics, index)
+        label, suffix = mark_label
+        rect, _ = self._mark_badge_geometry(line, option.fontMetrics, label, suffix, bool(index.data(self.BODY_PREVIEW)))
+        return label if rect.contains(point) else ''
+
     def paint(self, painter, option, index):
         style_option = QStyleOptionViewItem(option)
         self.initStyleOption(style_option, index)
@@ -210,32 +235,28 @@ class EntryDelegate(QStyledItemDelegate):
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         details = index.data(self.DETAILS)
         terms = index.data(self.HIGHLIGHT_TERMS) or []
-        line = QRect(area)
+        line, prefix_rect, pin_rect = self._first_line(area, option.fontMetrics, index)
         tags = index.data(self.TAGS)
-        if details or tags:
-            line.setHeight(option.fontMetrics.height() + (2 if mark_label else 0))
 
         prefix = index.data(self.INDEX_PREFIX) or ''
         if self.numbered:
-            pw = max(option.fontMetrics.horizontalAdvance(f"{n}. ") for n in range(1, 10))
             painter.setFont(option.font)
             painter.setPen(QColor(colors['MUTED']))
-            painter.drawText(QRect(line.left(), line.top(), pw, line.height()), flags, prefix)
-            line.setLeft(line.left() + pw)
+            painter.drawText(prefix_rect, flags, prefix)
 
         preview = index.data(self.PREVIEW) or ''
-        if index.data(self.PINNED):
-            pin_width = option.fontMetrics.horizontalAdvance(' ★')
-            pin_rect = QRect(line.right() - pin_width + 1, line.top(), pin_width, line.height())
+        if not pin_rect.isNull():
             painter.setFont(option.font)
             painter.setPen(QColor(colors['ACCENT']))
             painter.drawText(pin_rect, flags, ' ★')
-            line.setRight(pin_rect.left() - 1)
         detail_left = line.left()
         if mark_label:
             label, suffix = mark_label
             body = index.data(self.BODY_PREVIEW) or ''
-            if self._draw_mark_badge(painter, line, option.font, label, suffix, QColor(color_hex), terms, bool(body)):
+            badge, text = self._mark_badge_geometry(line, option.fontMetrics, label, suffix, bool(body))
+            if not badge.isEmpty():
+                self._draw_mark_badge(painter, badge, option.font, text, suffix, QColor(color_hex), terms)
+                line.setLeft(badge.right() + 7)
                 preview = body
         if line.width() > 0 and preview:
             _draw_highlighted_text(painter, line, flags, preview, option.font, colors['INK'], terms)
@@ -252,3 +273,42 @@ class EntryDelegate(QStyledItemDelegate):
                 colors['ACCENT'] if selected else colors['MUTED'], terms,
             )
         painter.restore()
+
+
+class EntryListWidget(QListWidget):
+    """让标签点击与普通话术点击走不同操作。"""
+
+    labelClicked = pyqtSignal(str)
+    _pressed_label = ''
+
+    def _label_at(self, point):
+        index = self.indexAt(point)
+        if not index.isValid():
+            return ''
+        option = QStyleOptionViewItem()
+        self.initViewItemOption(option)
+        option.rect = self.visualRect(index)
+        return self.itemDelegate().label_at(option, index, point)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed_label = self._label_at(event.position().toPoint())
+            if self._pressed_label:
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._label_at(event.position().toPoint()):
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._pressed_label:
+            label, self._pressed_label = self._pressed_label, ''
+            event.accept()
+            if self._label_at(event.position().toPoint()) == label:
+                self.labelClicked.emit(label)
+            return
+        super().mouseReleaseEvent(event)

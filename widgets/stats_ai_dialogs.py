@@ -181,7 +181,7 @@ class AIReplyDialog(QDialog):
         self.generate_btn.setObjectName('primaryButton')
         self.generate_btn.clicked.connect(self._generate_reply)
         action_row.addWidget(self.generate_btn)
-        self.status_label = QLabel('提示：生成结果仅填充在下方，请人工核对后再粘贴。')
+        self.status_label = QLabel('生成结果显示在下方，可核对和编辑。')
         self.status_label.setObjectName('helperText')
         action_row.addWidget(self.status_label, 1)
         layout.addLayout(action_row)
@@ -201,17 +201,18 @@ class AIReplyDialog(QDialog):
         layout.addLayout(target_row)
 
         bottom_row = QHBoxLayout()
-        self.paste_btn = QPushButton('粘贴到聊天窗口')
-        self.paste_btn.clicked.connect(self._paste_generated)
         bottom_row.addStretch()
-        self.copy_btn = QPushButton('复制草稿')
-        self.copy_btn.setEnabled(False)
-        self.copy_btn.clicked.connect(self._copy_draft)
-        self.reply_edit.textChanged.connect(
-            lambda: self.copy_btn.setEnabled(bool(self.reply_edit.toPlainText().strip()))
-        )
-        bottom_row.addWidget(self.copy_btn)
-        bottom_row.addWidget(self.paste_btn)
+        self.fill_btn = QPushButton('填入')
+        self.fill_btn.setToolTip('填入聊天输入框，可继续编辑')
+        self.fill_btn.clicked.connect(lambda: self._deliver_draft(auto_enter=False))
+        self.send_btn = QPushButton('发送')
+        self.send_btn.setToolTip('填入聊天输入框并按回车发送')
+        self.send_btn.setAutoDefault(False)
+        self.send_btn.clicked.connect(lambda: self._deliver_draft(auto_enter=True))
+        for button in (self.fill_btn, self.send_btn):
+            button.setEnabled(False)
+            bottom_row.addWidget(button)
+        self.reply_edit.textChanged.connect(self._update_draft_actions)
         close_btn = QPushButton('关闭')
         close_btn.clicked.connect(self.reject)
         bottom_row.addWidget(close_btn)
@@ -268,22 +269,37 @@ class AIReplyDialog(QDialog):
             QMessageBox.warning(self, 'AI 生成失败', err)
             return
         self.reply_edit.setPlainText(reply)
-        self.status_label.setText('已生成建议回复，请核对后粘贴。')
+        self.status_label.setText('已生成建议回复，请核对后填入或发送。')
 
-    def _paste_generated(self):
+    def _update_draft_actions(self):
+        has_draft = bool(self.reply_edit.toPlainText().strip())
+        self.fill_btn.setEnabled(has_draft)
+        self.send_btn.setEnabled(has_draft)
+
+    def _deliver_draft(self, *, auto_enter):
         text = self.reply_edit.toPlainText().strip()
         if not text:
-            QMessageBox.warning(self, '提示', '当前没有可粘贴的建议文本。')
             return
         lines = text.replace('\r\n', '\n').split('\n')
         html = ''.join(f'<p>{escape(line) if line else "<br/>"}</p>' for line in lines)
-        self._paste_to_target(html)
-
-    def _copy_draft(self):
-        text = self.reply_edit.toPlainText()
-        if text.strip():
-            QApplication.clipboard().setText(text)
-            self.status_label.setText('草稿已复制，可切换到聊天窗口粘贴。')
+        if self._target_timer.isActive():
+            self._capture_paste_target()
+        remembered = self.remembered_target
+        if (not _external_window_title(self.target_hwnd)
+                or (remembered and remembered[0] == self.target_hwnd
+                    and _window_owner(self.target_hwnd) != remembered[2])):
+            if remembered and remembered[0] == self.target_hwnd:
+                self.remembered_target = None
+            self._select_paste_target()
+            return
+        callback = self.on_paste_text
+        target_hwnd = self.target_hwnd
+        target_focus_hwnd = self.target_focus_hwnd
+        self.accept()
+        QTimer.singleShot(0, lambda: callback(
+            html, target_hwnd=target_hwnd, target_focus_hwnd=target_focus_hwnd,
+            auto_enter=auto_enter, normalize_legacy_breaks=False,
+        ))
 
     def _select_paste_target(self):
         self.target_hwnd = self.target_focus_hwnd = None
@@ -305,23 +321,3 @@ class AIReplyDialog(QDialog):
                 return
             self.remembered_target = (self.target_hwnd, self.target_focus_hwnd, owner)
             self.target_label.setText(f'粘贴目标：{title}')
-
-    def _paste_to_target(self, html):
-        if self._target_timer.isActive():
-            self._capture_paste_target()
-        remembered = self.remembered_target
-        if (not _external_window_title(self.target_hwnd)
-                or (remembered and remembered[0] == self.target_hwnd
-                    and _window_owner(self.target_hwnd) != remembered[2])):
-            if remembered and remembered[0] == self.target_hwnd:
-                self.remembered_target = None
-            self._select_paste_target()
-            return
-        callback = self.on_paste_text
-        target_hwnd = self.target_hwnd
-        target_focus_hwnd = self.target_focus_hwnd
-        self.accept()
-        QTimer.singleShot(0, lambda: callback(
-            html, target_hwnd=target_hwnd, target_focus_hwnd=target_focus_hwnd,
-            auto_enter=False, normalize_legacy_breaks=False,
-        ))

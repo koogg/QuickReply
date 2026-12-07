@@ -5,10 +5,11 @@ from PyQt6.QtCore import Qt, QTimer, QPoint, QEvent, QRect, QSize
 from PyQt6.QtGui import QColor, QMouseEvent, QPainter
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QMenu,
-    QListWidget, QApplication, QComboBox, QPushButton, QLabel
+    QApplication, QComboBox, QPushButton, QLabel, QMessageBox
 )
 
 from widgets.app_ui import toolbar_icon
+from widgets.dock_apps import choose_open_app
 from config import (
     MENU_PREVIEW_LENGTH, SETTINGS_DOCK_HEIGHT_DEFAULT, SETTINGS_DOCK_HEIGHT_MIN,
     SETTINGS_DOCK_HEIGHT_MAX, SETTINGS_DOCK_POSITION_DEFAULT,
@@ -16,11 +17,11 @@ from config import (
     SETTINGS_DOCK_WIDTH_MIN,
 )
 from utils import get_entry_preview, iter_matching_entries, make_entry_label, split_search_terms
-from widgets.entry_delegate import EntryDelegate, make_entry_list_item
+from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
 from widgets.entry_actions import ShortcutBar
 from widgets.theme import SEARCH_HINT, current_theme_colors
 from services.group_tree import format_group_display
-from services.process_matcher import get_window_process_name, matches_process_filter
+from services.process_matcher import dock_targets, get_window_process_name, matches_process_filter
 from services.window_filters import is_shell_surface_window, is_visible_window
 from services.window_activation import get_focused_window
 
@@ -69,6 +70,7 @@ class FloatingSearchWidget(QWidget):
         icon = toolbar_icon('search')
         self.setWindowIcon(icon)
         self.search_action.setIcon(icon)
+        self.add_app_btn.setIcon(toolbar_icon('dock-add-app'))
         self.ai_btn.setIcon(toolbar_icon('ai'))
         self.move_handle.setPixmap(toolbar_icon('dock-grip').pixmap(12, 12))
         self._update_pin_icon(self.pin_btn.isChecked())
@@ -108,6 +110,14 @@ class FloatingSearchWidget(QWidget):
         self.group_combo.setMinimumWidth(24)
         self.group_combo.currentIndexChanged.connect(self._on_group_filter_changed)
         header_layout.addWidget(self.group_combo, 1)
+        self.add_app_btn = QPushButton(toolbar_icon('dock-add-app'), '', self.right_header_widget)
+        self.add_app_btn.setFixedSize(26, 24)
+        self.add_app_btn.setIconSize(QSize(16, 16))
+        self.add_app_btn.setAccessibleName('加入自定义应用')
+        self.add_app_btn.setToolTip('加入自定义应用')
+        self.add_app_btn.setEnabled(callable(getattr(self.parent_app, '_save_document', None)))
+        self.add_app_btn.clicked.connect(self._add_dock_app)
+        header_layout.addWidget(self.add_app_btn)
         self.ai_btn = QPushButton(toolbar_icon('ai'), '', self.right_header_widget)
         self.ai_btn.setFixedSize(26, 24)
         self.ai_btn.setIconSize(QSize(16, 16))
@@ -156,9 +166,9 @@ class FloatingSearchWidget(QWidget):
         self.empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_label.hide()
         self.main_layout.addWidget(self.empty_label, 1)
-        self.result_list = QListWidget(self)
+        self.result_list = EntryListWidget(self)
         self.result_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.result_list.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.result_list.setResizeMode(EntryListWidget.ResizeMode.Adjust)
         self.result_list.setAccessibleDescription('点击话术填入输入框，Ctrl+Enter 直接发送')
         self._result_viewport = self.result_list.viewport()
         self.direct_send_button = QPushButton('发送', self._result_viewport)
@@ -175,6 +185,7 @@ class FloatingSearchWidget(QWidget):
             self.result_list, numbered=True, trailing_width=button_width, fit_width=True,
         ))
         self.result_list.itemClicked.connect(self._send_item)
+        self.result_list.labelClicked.connect(self.search_edit.setText)
         self._result_viewport.setMouseTracking(True)
         self._result_viewport.installEventFilter(self)
         self.result_list.verticalScrollBar().valueChanged.connect(self._hide_result_send_button)
@@ -227,7 +238,8 @@ class FloatingSearchWidget(QWidget):
         """同步主窗口分组列表到右侧吸附栏下拉框。"""
         if not hasattr(self, 'group_combo'):
             return
-        prev_data = self.group_combo.currentData()
+        settings = getattr(self.parent_app, 'settings', {})
+        prev_data = settings.get('dock_group_filter', '')
         self.group_combo.blockSignals(True)
         self.group_combo.clear()
         self.group_combo.addItem('全部分组', '')
@@ -247,7 +259,24 @@ class FloatingSearchWidget(QWidget):
 
     def _on_group_filter_changed(self):
         if self._orientation == '右侧':
+            group = self.group_combo.currentData()
+            app = self.parent_app
+            if group is not None and app is not None and group != app.settings.get('dock_group_filter', ''):
+                updated = {**app.settings, 'dock_group_filter': group}
+                save = getattr(app, '_save_document', None)
+                if save is None or save(app.data, app.group_order, updated):
+                    app.settings = updated
             self._refresh_result_list()
+
+    def _add_dock_app(self):
+        app = self.parent_app
+        mode, targets = dock_targets(app.settings)
+        process = choose_open_app(self, targets, get_window_process_name(self.last_tracked_hwnd))
+        if process and not matches_process_filter(process, 'custom', targets):
+            updated = {**app.settings, 'dock_filter_mode': mode, 'dock_target_processes': [*targets, process]}
+            if app._save_document(app.data, app.group_order, updated):
+                app.settings = updated
+                QMessageBox.information(self, '已加入自定义应用', process)
 
     def _apply_right_size(self, *, target_height=None, screen_area=None):
         settings = self.parent_app.settings if self.parent_app else {}
@@ -340,10 +369,10 @@ class FloatingSearchWidget(QWidget):
                 return
 
             settings = getattr(self.parent_app, 'settings', {}) if self.parent_app else {}
-            filter_mode = settings.get('dock_filter_mode', 'all')
-            if filter_mode != 'all':
+            filter_mode, targets = dock_targets(settings)
+            if filter_mode == 'custom':
                 proc_name = get_window_process_name(hwnd)
-                if not matches_process_filter(proc_name, filter_mode, settings.get('dock_target_processes', [])):
+                if not matches_process_filter(proc_name, filter_mode, targets):
                     if pinned:
                         self.last_tracked_hwnd = self.last_tracked_focus_hwnd = None
                         self._foreground_target = None
@@ -547,6 +576,10 @@ class FloatingSearchWidget(QWidget):
         if obj is getattr(self, 'move_handle', None) and self._handle_move_event(event):
             return True
         if obj is getattr(self, '_result_viewport', None):
+            if (event.type() in (QEvent.Type.Enter, QEvent.Type.MouseMove)
+                    and self._resize_origin is None
+                    and self.testAttribute(Qt.WidgetAttribute.WA_SetCursor)):
+                self.unsetCursor()
             if event.type() == QEvent.Type.MouseMove and not event.buttons():
                 self._show_result_send_button(event.position().toPoint())
             elif event.type() in (QEvent.Type.Leave, QEvent.Type.Resize):
@@ -665,6 +698,11 @@ class FloatingSearchWidget(QWidget):
             horizontal = 1
         return horizontal, point.y() >= self.height() - self.RESIZE_MARGIN
 
+    def leaveEvent(self, event):
+        if self._resize_origin is None:
+            self.unsetCursor()
+        super().leaveEvent(event)
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if self._orientation == '右侧':
@@ -717,8 +755,11 @@ class FloatingSearchWidget(QWidget):
         elif bottom:
             cursor = Qt.CursorShape.SizeVerCursor
         else:
-            cursor = Qt.CursorShape.ArrowCursor
-        self.setCursor(cursor)
+            cursor = None
+        if cursor is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(cursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent):

@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox,
     QPushButton, QTimeEdit, QLineEdit, QScrollArea, QFrame,
-    QPlainTextEdit, QTabWidget, QFormLayout
+    QPlainTextEdit, QTabWidget, QFormLayout, QListWidget
 )
 from widgets.app_ui import toolbar_icon
 from config import (
@@ -15,16 +15,10 @@ from config import (
 )
 from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
 from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
-from services.process_matcher import normalize_process_list
+from services.process_matcher import dock_targets, normalize_process_list
+from widgets.dock_apps import choose_open_app
 from widgets.hotkey_edit import HotkeyLineEdit
 from widgets.theme import THEMES, THEME_LABELS
-
-DOCK_PROCESS_PRESETS = (
-    'Weixin.exe', 'WeChat.exe', 'WXWork.exe', 'QQ.exe', 'TIM.exe', 'DingTalk.exe',
-    'AliWorkbench.exe', 'PddWorkbench.exe', 'JMWorkStation.exe', '千帆客服工作台.exe',
-    '抖店工作台.exe', '飞鸽客服工作台.exe', '闲管家-闲鱼客服聊天.exe',
-    'chrome.exe', 'msedge.exe',
-)
 
 # ---- 设置项小工具 ----------------------------------------------------------
 
@@ -166,25 +160,42 @@ class SettingsDialog(QDialog):
 
         self.dock_filter_combo = QComboBox()
         self.dock_filter_combo.addItem('全部应用', 'all')
-        self.dock_filter_combo.addItem('仅以下应用（白名单）', 'whitelist')
-        self.dock_filter_combo.addItem('排除以下应用（黑名单）', 'blacklist')
-        filter_idx = self.dock_filter_combo.findData(self.settings.get('dock_filter_mode', 'all'))
-        self.dock_filter_combo.setCurrentIndex(max(0, filter_idx))
-        self.dock_filter_combo.currentIndexChanged.connect(self._on_dock_filter_changed)
+        self.dock_filter_combo.addItem('自定义应用', 'custom')
+        mode, targets = dock_targets(self.settings)
+        self.dock_filter_combo.setCurrentIndex(self.dock_filter_combo.findData(mode))
         inner.addRow('吸附目标', self.dock_filter_combo)
 
         self.dock_processes_widget = QWidget()
-        proc_layout = QHBoxLayout(self.dock_processes_widget)
+        proc_layout = QVBoxLayout(self.dock_processes_widget)
         proc_layout.setContentsMargins(0, 0, 0, 0)
+        self.dock_process_list = QListWidget()
+        self.dock_process_list.setMaximumHeight(118)
+        self.dock_process_list.setAccessibleName('自定义应用列表')
+        self.dock_process_list.addItems(targets)
+        proc_layout.addWidget(self.dock_process_list)
+        manual_row = QHBoxLayout()
         self.dock_processes_edit = QLineEdit()
-        self.dock_processes_edit.setPlaceholderText('例如 Weixin.exe, WXWork.exe, chrome.exe')
-        self.dock_processes_edit.setText(', '.join(self.settings.get('dock_target_processes', [])))
-        proc_layout.addWidget(self.dock_processes_edit, 1)
-        preset_btn = QPushButton('常用预设')
-        preset_btn.setToolTip('追加微信、千牛、拼多多、京麦、千帆、抖店等进程')
-        preset_btn.clicked.connect(self._fill_preset_processes)
-        proc_layout.addWidget(preset_btn)
-        inner.addRow('进程名称', self.dock_processes_widget)
+        self.dock_processes_edit.setPlaceholderText('进程名，例如 Weixin.exe')
+        self.dock_processes_edit.returnPressed.connect(self._add_typed_processes)
+        manual_row.addWidget(self.dock_processes_edit, 1)
+        add_process_btn = QPushButton('添加')
+        add_process_btn.setAutoDefault(False)
+        add_process_btn.clicked.connect(self._add_typed_processes)
+        manual_row.addWidget(add_process_btn)
+        proc_layout.addLayout(manual_row)
+        actions = QHBoxLayout()
+        open_app_btn = QPushButton('从打开的应用添加…')
+        open_app_btn.clicked.connect(self._add_open_app)
+        actions.addWidget(open_app_btn)
+        remove_process_btn = QPushButton('移除所选')
+        remove_process_btn.setEnabled(False)
+        self.dock_process_list.currentItemChanged.connect(
+            lambda item, _: remove_process_btn.setEnabled(item is not None),
+        )
+        remove_process_btn.clicked.connect(lambda: self.dock_process_list.takeItem(self.dock_process_list.currentRow()))
+        actions.addWidget(remove_process_btn)
+        proc_layout.addLayout(actions)
+        inner.addRow('自定义应用列表', self.dock_processes_widget)
         dock.addWidget(box)
 
         # ---- 通用 -----------------------------------------------------
@@ -302,7 +313,6 @@ class SettingsDialog(QDialog):
 
         self._on_trigger_type_changed(self.trigger_combo.currentText())
         self._on_dock_pos_changed(self.dock_pos_combo.currentText())
-        self._on_dock_filter_changed()
         self._on_ai_enabled_changed(self.ai_enabled_check.isChecked())
 
     def _on_ai_enabled_changed(self, enabled):
@@ -373,14 +383,22 @@ class SettingsDialog(QDialog):
     def _on_dock_pos_changed(self, pos):
         self.dock_form.setRowVisible(self.dock_width_spin, pos == '右侧')
 
-    def _on_dock_filter_changed(self):
-        mode = self.dock_filter_combo.currentData()
-        self.dock_form.setRowVisible(self.dock_processes_widget, mode != 'all')
+    def _dock_processes(self):
+        return [self.dock_process_list.item(row).text() for row in range(self.dock_process_list.count())]
 
-    def _fill_preset_processes(self):
-        existing = normalize_process_list(self.dock_processes_edit.text())
-        merged = normalize_process_list([*existing, *DOCK_PROCESS_PRESETS])
-        self.dock_processes_edit.setText(', '.join(merged))
+    def _append_dock_processes(self, processes):
+        existing = set(self._dock_processes())
+        self.dock_process_list.addItems([process for process in normalize_process_list(processes)
+                                        if process not in existing])
+
+    def _add_typed_processes(self):
+        self._append_dock_processes(self.dock_processes_edit.text())
+        self.dock_processes_edit.clear()
+
+    def _add_open_app(self):
+        process = choose_open_app(self, self._dock_processes())
+        if process:
+            self._append_dock_processes([process])
 
     def _on_trigger_type_changed(self, trigger_type):
         self.trigger_form.setRowVisible(self.key_edit, trigger_type == '自定义热键')
@@ -401,7 +419,7 @@ class SettingsDialog(QDialog):
             'dock_width': self.dock_width_spin.value(),
             'dock_enabled': self.dock_enabled_check.isChecked(),
             'dock_filter_mode': self.dock_filter_combo.currentData() or 'all',
-            'dock_target_processes': normalize_process_list(self.dock_processes_edit.text()),
+            'dock_target_processes': self._dock_processes(),
             'send_mode': self.send_mode_combo.currentData() or 'paste_only',
             'restore_clipboard_after_paste': self.restore_clipboard_check.isChecked(),
             'theme': self.theme_combo.currentData() or 'light',

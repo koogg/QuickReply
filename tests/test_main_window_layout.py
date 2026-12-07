@@ -79,6 +79,34 @@ def test_main_entry_list_keeps_group_and_cross_group_search_behavior(qapp):
     qapp.processEvents()
 
 
+def test_clicking_marked_label_searches_from_main_and_quick_select(qapp):
+    from PyQt6.QtCore import QPoint, Qt
+    from PyQt6.QtTest import QTest
+    from widgets.quick_select import QuickSelectPopup
+
+    window = LayoutOnlyWindow()
+    window.settings = {}
+    window.group_order = ['演示']
+    title = '很长的标题' * 30
+    window.data = {'演示': [{'title': title, 'html_content': '正文', 'color': '#2e7d32'},
+                         {'title': '其他话术'}]}
+    window.refresh_group_list()
+    popup = QuickSelectPopup(window)
+    for widget in (window, popup):
+        widget.show()
+        qapp.processEvents()
+        view = widget.entry_list
+        rect = view.visualItemRect(view.item(0))
+        prefix = max(view.fontMetrics().horizontalAdvance(f'{n}. ') for n in range(1, 10)) if widget is popup else 0
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                         pos=QPoint(rect.left() + 14 + prefix, rect.top() + 8))
+        assert widget.search_edit.text() == title
+        assert widget.isVisible() and view.count() == 1
+        widget.hide()
+    popup.deleteLater()
+    window.deleteLater()
+
+
 def test_search_matches_chinese_text_beyond_preview_in_all_windows(qapp):
     from widgets.quick_select import QuickSelectPopup
     from widgets.search_widget import FloatingSearchWidget
@@ -445,8 +473,9 @@ def test_legacy_hotkeys_do_not_register_or_appear_in_lists(qapp, monkeypatch):
     assert window.data['售后'][0]['hotkey'] == key
 
 
-def test_dock_scope_and_empty_states(qapp):
+def test_dock_scope_and_empty_states(qapp, tmp_path, monkeypatch):
     from widgets.search_widget import FloatingSearchWidget
+    monkeypatch.chdir(tmp_path)
     window = LayoutOnlyWindow()
     window.settings = {'dock_position': '右侧'}
     window.data = {'售前': [], '售后': [{'html_content': '退款'}]}
@@ -493,8 +522,8 @@ def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
     dialog.dock_pos_combo.setCurrentText('底部')
     assert not dialog.dock_width_spin.isVisible()
     assert not dialog.dock_form.labelForField(dialog.dock_width_spin).isVisible()
-    assert not dialog.dock_processes_widget.isVisible()
-    dialog.dock_filter_combo.setCurrentIndex(dialog.dock_filter_combo.findData('whitelist'))
+    assert [dialog.dock_filter_combo.itemText(i) for i in range(dialog.dock_filter_combo.count())] == ['全部应用', '自定义应用']
+    dialog.dock_filter_combo.setCurrentIndex(dialog.dock_filter_combo.findData('custom'))
     assert dialog.dock_processes_widget.isVisible()
     assert 'dock_hotkey' not in dialog.get_settings()
     tabs.setCurrentIndex(2)

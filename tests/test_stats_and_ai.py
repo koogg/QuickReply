@@ -167,16 +167,18 @@ def test_ai_model_defaults_in_settings_and_generation(qapp, monkeypatch, stored,
     settings_dialog.close()
 
 
-def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypatch):
+@pytest.mark.parametrize('auto_enter', [False, True])
+def test_ai_delivery_without_dock_selects_target_and_preserves_draft(qapp, monkeypatch, auto_enter):
     from widgets import stats_ai_dialogs as dialogs
     from PyQt6.QtWidgets import QDialog
 
     calls = []
-    dialog = AIReplyDialog({'send_mode': 'paste_and_enter'},
+    dialog = AIReplyDialog({'send_mode': 'paste_only' if auto_enter else 'paste_and_enter'},
                            lambda html, **options: calls.append((html, options)))
+    button = dialog.send_btn if auto_enter else dialog.fill_btn
     dialog.reply_edit.setPlainText('您好 <客户>\n第二行[分段]')
     dialog.show()
-    dialog.paste_btn.click()
+    button.click()
     assert dialog.isVisible() and dialog.reply_edit.toPlainText().endswith('[分段]')
     assert dialog._target_timer.isActive() and not calls
 
@@ -192,12 +194,12 @@ def test_ai_paste_without_dock_selects_target_and_preserves_draft(qapp, monkeypa
     monkeypatch.setattr(dialog, 'isActiveWindow', lambda: True)
     dialog._capture_paste_target()
     assert dialog.target_label.text() == '粘贴目标：测试聊天'
-    dialog.paste_btn.click()
+    button.click()
     assert dialog.result() == QDialog.DialogCode.Accepted and not calls
     qapp.processEvents()
     assert calls == [('<p>您好 &lt;客户&gt;</p><p>第二行[分段]</p>', {
         'target_hwnd': 21, 'target_focus_hwnd': 22,
-        'auto_enter': False, 'normalize_legacy_breaks': False,
+        'auto_enter': auto_enter, 'normalize_legacy_breaks': False,
     })]
 
 
@@ -290,15 +292,19 @@ def test_ai_remembers_selected_window_between_dialogs(qapp, monkeypatch):
     assert window._ai_paste_target is None
 
 
-def test_ai_copies_plain_draft_without_a_target(qapp):
-    clipboard = qapp.clipboard()
-    dialog = AIReplyDialog({}, lambda *a, **kw: None)
-    assert not dialog.copy_btn.isEnabled()
-    dialog.reply_edit.setPlainText('  您好 <客户>\n第二行')
-    assert dialog.copy_btn.isEnabled()
+def test_ai_draft_actions_require_text_and_close_without_delivering(qapp):
+    calls = []
+    dialog = AIReplyDialog({}, lambda *a, **kw: calls.append((a, kw)))
+    layout = dialog.layout()
+    bottom = layout.itemAt(layout.count() - 1).layout()
+    buttons = [bottom.itemAt(i).widget() for i in range(1, bottom.count())]
+    assert [button.text() for button in buttons] == ['填入', '发送', '关闭']
+    assert not dialog.fill_btn.isEnabled() and not dialog.send_btn.isEnabled()
+    dialog.reply_edit.setPlainText('   ')
+    assert not dialog.fill_btn.isEnabled() and not dialog.send_btn.isEnabled()
+    dialog.reply_edit.setPlainText('您好')
+    assert dialog.fill_btn.isEnabled() and dialog.send_btn.isEnabled()
+    assert not dialog.send_btn.autoDefault()
     dialog.show()
-    dialog.copy_btn.click()
-    assert clipboard.text() == '  您好 <客户>\n第二行'
-    assert dialog.isVisible() and dialog.target_hwnd is None
-    assert '草稿已复制' in dialog.status_label.text()
-    dialog.close()
+    buttons[-1].click()
+    assert not dialog.isVisible() and not calls

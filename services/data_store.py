@@ -8,6 +8,7 @@ from config import (
     BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
 )
 from services.group_tree import ordered_groups
+from services.process_matcher import dock_targets
 
 
 CURRENT_SCHEMA_VERSION = 1
@@ -152,6 +153,9 @@ def migrate_document(document):
         *(name for name in migrated['group_order'] if name in data), *data,
     ])
     migrated['settings'] = _normalize_backup_settings(migrated['settings'])
+    settings = migrated['settings']
+    if 'dock_filter_mode' in settings:
+        settings['dock_filter_mode'], settings['dock_target_processes'] = dock_targets(settings)
     return migrated
 
 

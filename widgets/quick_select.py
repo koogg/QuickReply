@@ -11,7 +11,7 @@ from widgets.app_ui import toolbar_icon
 from config import MENU_PREVIEW_LENGTH
 from services.group_tree import format_group_display
 from widgets.entry_actions import ShortcutBar
-from widgets.entry_delegate import EntryDelegate, make_entry_list_item
+from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
 from widgets.theme import SEARCH_HINT
 from utils import iter_matching_entries, split_search_terms
 from services.window_activation import get_focused_window
@@ -112,8 +112,9 @@ class QuickSelectPopup(QWidget):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 4, 4)
         right_layout.setSpacing(2)
-        self.entry_list = QListWidget()
+        self.entry_list = EntryListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list, numbered=True))
+        self.entry_list.labelClicked.connect(self.search_edit.setText)
         self.entry_list.itemClicked.connect(self._send_entry)
         header = QHBoxLayout()
         self.scope_label = _ScopeLabel()

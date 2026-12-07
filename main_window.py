@@ -32,7 +32,7 @@ from services.group_tree import (
 )
 from services.stats_service import clear_usage_stats, record_daily_send
 from widgets.app_ui import toolbar_icon
-from widgets.entry_delegate import EntryDelegate, make_entry_list_item
+from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
 from widgets.entry_actions import BatchEntryDialog, ShortcutOrderDialog
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
 from widgets.theme import SEARCH_HINT, apply_theme
@@ -198,8 +198,9 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.scope_label.setMinimumWidth(0)
         right_layout.addWidget(self.scope_label)
 
-        self.entry_list = QListWidget()
+        self.entry_list = EntryListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
+        self.entry_list.labelClicked.connect(self.search_edit.setText)
         self.entry_list.itemDoubleClicked.connect(self.edit_entry)
         self.entry_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.entry_list.setDragEnabled(True)

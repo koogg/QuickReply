@@ -1,6 +1,10 @@
 """QuickReply 助手图标与 Ant Design 图标（iconfont 合集 9402，MIT）。"""
 
 PATHS = {
+    'dock-add-app': (
+        'M152 176h720v672H152zM224 320v448h576V320z'
+        'M472 402h80v104h104v80H552v104h-80V586H368v-80h104z'
+    ),
     'dock-grip': (
         'M320 240h112v112H320zM592 240h112v112H592zM320 456h112v112H320z'
         'M592 456h112v112H592zM320 672h112v112H320zM592 672h112v112H592z'

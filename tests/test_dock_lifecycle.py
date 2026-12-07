@@ -46,7 +46,8 @@ def test_dock_ai_opens_existing_dialog_above_right_panel(qapp, monkeypatch):
 
     monkeypatch.setattr(AIReplyDialog, 'exec', open_dialog)
     window = DockTestWindow()
-    window.settings.update(dock_position='右侧', dock_width=120)
+    from config import SETTINGS_DOCK_WIDTH_MIN
+    window.settings.update(dock_position='右侧', dock_width=SETTINGS_DOCK_WIDTH_MIN)
     window._ai_paste_target = None
     dock = window.floating_search = FloatingSearchWidget(window)
     dock.show()
@@ -194,6 +195,18 @@ def test_resize_drag_persists_both_dimensions_and_rolls_back_on_failure(qapp, mo
     assert (dock.width(), dock.height()) == (330, 370)
     saved = json.loads((tmp_path / 'Date.json').read_text('utf-8'))['settings']
     assert (saved['dock_width'], saved['dock_height']) == (330, 370)
+
+    edge = QPoint(dock.width() - 2, dock.height() // 2)
+    no_button = Qt.MouseButton.NoButton
+    qapp.sendEvent(dock, QMouseEvent(QEvent.Type.MouseMove, QPointF(edge), QPointF(dock.mapToGlobal(edge)),
+                                   no_button, no_button, Qt.KeyboardModifier.NoModifier))
+    assert dock.cursor().shape() == Qt.CursorShape.SizeHorCursor
+    viewport = dock.result_list.viewport()
+    row = dock.result_list.visualItemRect(dock.result_list.item(0)).center()
+    qapp.sendEvent(viewport, QMouseEvent(QEvent.Type.MouseMove, QPointF(row), QPointF(viewport.mapToGlobal(row)),
+                                       no_button, no_button, Qt.KeyboardModifier.NoModifier))
+    assert viewport.cursor().shape() == Qt.CursorShape.ArrowCursor
+
     with monkeypatch.context() as patch:
         patch.setattr(window, '_save_document', lambda *args: False)
         drag_corner(20, -30)
@@ -212,6 +225,7 @@ def test_resize_drag_persists_both_dimensions_and_rolls_back_on_failure(qapp, mo
 
 
 def test_right_dock_draws_entry_mark_color_around_tag_text(qapp, monkeypatch):
+    from PyQt6.QtCore import QPoint, Qt
     from widgets.entry_delegate import EntryDelegate
     from widgets.search_widget import FloatingSearchWidget
 
@@ -237,6 +251,13 @@ def test_right_dock_draws_entry_mark_color_around_tag_text(qapp, monkeypatch):
     assert image.pixelColor(3, mid).name() != '#2e7d32'
     assert any(image.pixelColor(x, y).name() == '#2e7d32' for x in range(25, min(110, rect.right()))
                for y in range(rect.top(), mid))
+    sent = []
+    monkeypatch.setattr(window, '_do_paste_text', lambda *args, **kwargs: sent.append(args))
+    dock.last_tracked_hwnd = 123
+    prefix = max(view.fontMetrics().horizontalAdvance(f'{n}. ') for n in range(1, 10))
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton,
+                     pos=QPoint(rect.left() + 14 + prefix, rect.top() + 8))
+    assert dock.search_edit.text() == '库存' and not sent
     window.data['演示'][0].update(title='标题', html_content='开头' * 30 + '命中')
     dock.pending_search_text = '命中'
     dock._refresh_result_list()
@@ -250,6 +271,39 @@ def test_right_dock_draws_entry_mark_color_around_tag_text(qapp, monkeypatch):
     dock.stop_dock()
     dock.deleteLater()
     window.deleteLater()
+
+
+def test_right_dock_restores_group_filter_from_disk_and_handles_removed_group(qapp, monkeypatch, tmp_path):
+    from services.data_store import load_json_document
+    from widgets.search_widget import FloatingSearchWidget
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
+    monkeypatch.setattr(FloatingSearchWidget, 'update_position', lambda self: None)
+    window = DockTestWindow()
+    window.settings['dock_position'] = '右侧'
+    window.group_order.append('售后/物流')
+    window.data['售后/物流'] = [{'html_content': '查物流'}]
+    dock = FloatingSearchWidget(window)
+    dock.show()
+    dock.group_combo.setCurrentIndex(dock.group_combo.findData('售后/物流'))
+    assert dock.result_list.count() == 1
+    dock.stop_dock()
+    dock.deleteLater()
+    window.settings = load_json_document('Date.json')['settings']
+    assert window.settings['dock_group_filter'] == '售后/物流'
+
+    reopened = FloatingSearchWidget(window)
+    reopened.show()
+    assert reopened.group_combo.currentData() == '售后/物流'
+    assert reopened.result_list.item(0).text() == '查物流'
+    del window.data['售后/物流']
+    reopened.refresh_groups()
+    assert reopened.group_combo.currentData() == ''
+    reopened.stop_dock()
+    reopened.deleteLater()
+    window.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_right_dock_row_fills_input_and_hover_button_sends_exact_row(qapp, monkeypatch):
@@ -412,7 +466,7 @@ def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypat
     import widgets.search_widget as search
 
     window = DockTestWindow()
-    window.settings.update(dock_position='右侧', dock_filter_mode='whitelist',
+    window.settings.update(dock_position='右侧', dock_filter_mode='custom',
                            dock_target_processes=['weixin.exe'])
     foreground = None
     valid = True
