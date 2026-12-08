@@ -60,22 +60,15 @@ def test_paste_controller_ignores_escaped_attachment_and_image(
     monkeypatch.setattr(paste_controller, 'MEDIA_BASE_DIR', str(base))
     controller = paste_controller.PasteControllerMixin()
 
-    html = (
+    operations = controller._build_paste_operations(
         '<a href="files/manual.pdf">manual</a>'
         '<a href="../secret.txt">secret</a>'
-    )
-    files = [
-        operation[1] for operation in controller._build_paste_operations(html)
-        if operation[0] == 'file'
-    ]
-    assert files == [str(attachment)]
-
-    converted = controller._convert_html_for_paste(
         '<img src="images/hello.png"><img src="../secret.txt">'
     )
-    normalized_image = str(image).replace('\\', '/')
-    assert f'src="{normalized_image}"' in converted
-    assert 'src="../secret.txt"' in converted
+    assert [operation for operation in operations if operation[0] in {'file', 'image'}] == [
+        ('file', str(attachment)),
+        ('image', str(image)),
+    ]
 
 
 def test_mixed_text_and_files_keep_editor_order(tmp_path, monkeypatch):
@@ -172,6 +165,22 @@ def test_paste_queue_executes_in_order_and_stops_on_failure(tmp_path, monkeypatc
         ('html', '丙'),
     ]
     assert pasted == (expected if succeeds else expected[:1])
+    assert controller._paste_target_hwnd is None
+
+
+@pytest.mark.parametrize('name', ['missing.png', 'hello.png'])
+def test_bitmap_paste_stops_before_enter_if_an_image_cannot_be_loaded(qapp, tmp_path, monkeypatch, name):
+    base, _, _ = create_media_tree(tmp_path)
+    monkeypatch.setattr(paste_controller, 'MEDIA_BASE_DIR', str(base))
+    controller = paste_controller.PasteControllerMixin()
+    actions = []
+    controller._notify_paste_failure = lambda message: actions.append(message)
+    controller._paste_ctrl_v = lambda: pytest.fail('不应粘贴无效图片')
+    controller._send_enter_key = lambda: pytest.fail('图片失败后不应发送')
+
+    controller._do_paste_text(f'<img src=images/{name}>', target_hwnd=123, auto_enter=True)
+
+    assert len(actions) == 1 and name in actions[0]
     assert controller._paste_target_hwnd is None
 
 

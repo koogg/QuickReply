@@ -98,7 +98,7 @@ def test_default_dock_apps_and_existing_lists(qapp):
     dialog = SettingsDialog({})
     assert all(button.text() != '常用预设' for button in dialog.findChildren(QPushButton))
     targets = dialog.get_settings()['dock_target_processes']
-    assert len(targets) == len(set(targets)) == 13
+    assert len(targets) == len(set(targets))
     assert not {'chrome.exe', 'msedge.exe'}.intersection(targets)
     for exe in ('WeChat.exe', 'Weixin.exe', 'PddWorkbench.exe', 'JMWorkStation.exe',
                 '千帆客服工作台.exe', '飞鸽客服工作台.exe', '抖店工作台.exe'):

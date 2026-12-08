@@ -11,7 +11,7 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DEFAULT_DOCK_PROCESSES = (
     'weixin.exe', 'wechat.exe', 'wxwork.exe', 'qq.exe', 'tim.exe', 'dingding.exe',
     'aliworkbench.exe', 'pddworkbench.exe', 'jmworkstation.exe', '千帆客服工作台.exe',
-    '抖店工作台.exe', '飞鸽客服工作台.exe', '闲管家-闲鱼客服聊天.exe',
+    '抖店工作台.exe', '飞鸽客服工作台.exe', '闲管家-闲鱼客服聊天.exe', 'dingtalk.exe',
 )
 
 

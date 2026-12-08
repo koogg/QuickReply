@@ -72,27 +72,42 @@ def test_saved_content_preserves_order_and_file_bytes(add_from_editor, parts):
     for op in window._build_paste_operations(html):
         if op[0] == 'file':
             items.append(Path(op[1]).read_text(encoding='utf8'))
-        elif '图片' in parts:
-            assert '<img' in op[1]
-            items.extend(op[2].replace('\ufffc', '|图片|').split('|'))
+        elif op[0] == 'image':
+            assert not QImage(op[1]).isNull()
+            items.append('图片')
         else:
             items.append(op[2])
     assert items == parts
 
 
-def test_mixed_reply_reaches_receiving_editor(qapp, add_from_editor, monkeypatch):
+@pytest.mark.parametrize(('parts', 'legacy_image_setting', 'auto_enter', 'expected_text'), [
+    (['开头', 'A', '中间', 'B', '结尾'], None, False, '开头中间结尾'),
+    (['开头', '图片', '中间', 'A', '结尾'], False, True, '开头中间结尾'),
+    (['图片'], None, False, ''),
+    (['图片', '图片'], True, False, ''),
+])
+def test_reply_reaches_receiving_editor(
+        qapp, add_from_editor, monkeypatch, parts, legacy_image_setting, auto_enter, expected_text):
     # offscreen 使用进程专用剪贴板，避免覆盖桌面用户的剪贴板。
     if qapp.platformName() != 'offscreen':
         pytest.skip('仅在独立 Qt 剪贴板中执行收件验证')
-    parts = ['开头', 'A', '中间', 'B', '结尾']
     window, _ = add_from_editor(parts)
+    if legacy_image_setting is not None:
+        window.settings['paste_images_as_bitmap'] = legacy_image_setting
+    if auto_enter:
+        window.settings['send_mode'] = 'paste_and_enter'
     received = []
+    expected = [*parts, '发送回车'] if auto_enter else parts
 
     class Receiver(QTextEdit):
         def insertFromMimeData(self, source):
             if source.hasUrls():
                 url, = source.urls()
                 received.append(Path(url.toLocalFile()).read_text(encoding='utf8'))
+            elif source.hasImage():
+                image = source.imageData()
+                assert not source.hasHtml() and image.pixelColor(0, 0) == Qt.GlobalColor.blue
+                received.append('图片')
             else:
                 received.append(QTextDocumentFragment.fromHtml(source.html()).toPlainText())
                 super().insertFromMimeData(source)
@@ -102,18 +117,23 @@ def test_mixed_reply_reaches_receiving_editor(qapp, add_from_editor, monkeypatch
     def paste_to_receiver():
         QTest.keyClick(receiver, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
         return True
+
+    def record_enter():
+        received.append('发送回车')
+        return True
+
     monkeypatch.setattr(window, '_paste_ctrl_v', paste_to_receiver)
+    monkeypatch.setattr(window, '_send_enter_key', record_enter)
     popup = QuickSelectPopup(window)
     popup.target_hwnd = int(receiver.winId())
     popup.show()
     QTest.keyClick(popup.search_edit, Qt.Key.Key_Return)
     for _ in range(100):
         QTest.qWait(30)
-        if received == parts:
+        if received == expected and window._paste_target_hwnd is None:
             break
-    assert received == parts
-    assert receiver.toPlainText() == '开头中间结尾'
-    QTest.qWait(150)
+    assert received == expected
+    assert receiver.toPlainText() == expected_text
     assert window._paste_target_hwnd is None
 
 

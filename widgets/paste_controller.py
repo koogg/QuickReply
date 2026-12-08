@@ -2,9 +2,10 @@ import os
 import re
 import ctypes as _ctypes
 import time
+from html import unescape
 
 from PyQt6.QtCore import QTimer, QMimeData, QUrl
-from PyQt6.QtGui import QTextDocumentFragment
+from PyQt6.QtGui import QImage, QTextDocumentFragment
 from PyQt6.QtWidgets import QApplication
 
 from config import (
@@ -19,9 +20,12 @@ from utils import logger, normalize_legacy_reply_breaks
 
 
 WM_PASTE = 0x0302
-ATTACHMENT_LINK_RE = re.compile(
+PASTE_MEDIA_RE = re.compile(
     r'<a\b[^>]*\bhref\s*=\s*(?P<quote>["\'])'
-    r'(?P<path>[^"\']+)(?P=quote)[^>]*>.*?</a\s*>',
+    r'(?P<path>[^"\']+)(?P=quote)[^>]*>.*?</a\s*>'
+    r'''|<img\b(?:[^>"']|"[^"]*"|'[^']*')*?\s+src\s*=\s*'''
+    r'''(?:"(?P<img_double>[^"]*)"|'(?P<img_single>[^']*)'|(?P<img_bare>[^\s"'=<>`]+))'''
+    r'''(?:[^>"']|"[^"]*"|'[^']*')*>''',
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -56,19 +60,26 @@ class PasteControllerMixin:
         self._run_next_paste_operation(sequence_id)
 
     def _build_paste_operations(self, html_content, *, auto_enter=False, normalize_legacy_breaks=True):
-        """按顺序粘贴富文本和文件，仅在直发模式下追加一次回车。"""
+        """按顺序粘贴富文本、图片和文件，仅在直发模式下追加一次回车。"""
         html = html_content or ''
         if normalize_legacy_breaks:
             html = normalize_legacy_reply_breaks(html)
         abs_base = os.path.abspath(MEDIA_BASE_DIR)
         operations = []
         cursor = 0
-        for match in ATTACHMENT_LINK_RE.finditer(html):
-            full_path = resolve_media_path(abs_base, match.group('path'), must_exist=True)
+        for match in PASTE_MEDIA_RE.finditer(html):
+            attachment = match.group('path')
+            if attachment is not None:
+                kind = 'file'
+                full_path = resolve_media_path(abs_base, attachment, must_exist=True)
+            else:
+                kind = 'image'
+                source = match.group('img_double') or match.group('img_single') or match.group('img_bare') or ''
+                full_path = resolve_media_path(abs_base, unescape(source))
             if not full_path:
                 continue
             self._append_html_operation(operations, html[cursor:match.start()])
-            operations.append(('file', full_path))
+            operations.append((kind, full_path))
             cursor = match.end()
         self._append_html_operation(operations, html[cursor:])
         if auto_enter and operations:
@@ -78,10 +89,9 @@ class PasteControllerMixin:
     def _append_html_operation(self, operations, html_fragment):
         if not html_fragment:
             return
-        processed_html = self._convert_html_for_paste(html_fragment)
-        fragment = QTextDocumentFragment.fromHtml(processed_html)
+        fragment = QTextDocumentFragment.fromHtml(html_fragment)
         plain = fragment.toPlainText()
-        if not plain and not re.search(r'<img\b', processed_html, re.IGNORECASE):
+        if not plain and not re.search(r'<img\b', html_fragment, re.IGNORECASE):
             return
         # 分割点可能位于完整 Qt HTML 文档中间，重新序列化为独立有效片段。
         operations.append(('html', fragment.toHtml(), plain))
@@ -104,6 +114,14 @@ class PasteControllerMixin:
         mime = QMimeData()
         if operation[0] == 'file':
             mime.setUrls([QUrl.fromLocalFile(operation[1])])
+            next_delay = PASTE_FILE_DELAY_MS
+        elif operation[0] == 'image':
+            bitmap = QImage(operation[1])
+            if bitmap.isNull():
+                self._finish_paste()
+                self._notify_paste_failure(f'无法读取话术图片「{os.path.basename(operation[1])}」，已停止粘贴。')
+                return
+            mime.setImageData(bitmap)
             next_delay = PASTE_FILE_DELAY_MS
         else:
             mime.setHtml(operation[1])
@@ -184,21 +202,6 @@ class PasteControllerMixin:
                     tray.showMessage(APP_NAME, message, QSystemTrayIcon.MessageIcon.Warning, 2500)
             except Exception:
                 pass
-
-    def _convert_html_for_paste(self, html_content):
-        abs_base = os.path.abspath(MEDIA_BASE_DIR)
-
-        def repl_img(m):
-            prefix = m.group(1)
-            quote = m.group(2)
-            path = m.group(3)
-            full = resolve_media_path(abs_base, path, must_exist=True)
-            if full:
-                return prefix + quote + full.replace('\\', '/') + quote
-            return m.group(0)
-
-        return re.sub(r'(<img[^>]*?\bsrc\s*=\s*)(["\'])([^"\']+)\2',
-                      repl_img, html_content)
 
     def _ensure_target_focus(self):
         hwnd = self._paste_target_hwnd

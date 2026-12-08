@@ -500,13 +500,16 @@ def test_dock_scope_and_empty_states(qapp, tmp_path, monkeypatch):
 
 
 def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
-    from PyQt6.QtWidgets import QDialog, QDialogButtonBox, QTabWidget
+    from PyQt6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QTabWidget
     from widgets.settings_dialog import SettingsDialog
     window = LayoutOnlyWindow()
     key = '<ctrl>+<alt>+q'
     window.data = {'售后': [{'html_content': '退款', 'hotkey': key}]}
     window.group_order = ['售后']
-    dialog = SettingsDialog({'trigger_type': 'keyboard', 'trigger_key': key, 'dock_hotkey': key}, window)
+    dialog = SettingsDialog({
+        'trigger_type': 'keyboard', 'trigger_key': key, 'dock_hotkey': key,
+        'paste_images_as_bitmap': False,
+    }, window)
     tabs = dialog.findChild(QTabWidget)
     assert [tabs.tabText(i) for i in range(tabs.count())] == ['快捷与通用', '吸附', 'AI 辅助', '数据与备份']
     icons = [tabs.tabIcon(i).pixmap(18, 18).toImage() for i in range(tabs.count())]
@@ -516,6 +519,8 @@ def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
     dialog.show()
     assert dialog.trigger_combo.y() < dialog.key_edit.y()
     assert dialog.send_mode_combo.y() < dialog.theme_combo.y() < dialog.font_size_spin.y()
+    assert '图片按剪贴板粘贴' not in {check.text() for check in dialog.findChildren(QCheckBox)}
+    assert 'paste_images_as_bitmap' not in dialog.get_settings()
     tabs.setCurrentIndex(1)
     assert dialog.dock_pos_combo.currentText() == '右侧'
     assert dialog.dock_width_spin.isVisible()
