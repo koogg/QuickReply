@@ -17,7 +17,8 @@ from config import (
     EDITOR_IMAGE_MAX_WIDTH,
 )
 from services.media_paths import resolve_media_path, to_media_relative_path
-from utils import logger, normalize_legacy_reply_breaks
+from services.search_service import normalize_legacy_reply_breaks
+from utils import logger
 
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp', '.ico', '.tiff', '.tif'}

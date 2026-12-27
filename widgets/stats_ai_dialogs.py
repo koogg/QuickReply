@@ -15,10 +15,8 @@ from PyQt6.QtWidgets import (
 )
 
 from config import AI_BASE_URL_DEFAULT, AI_MODEL_DEFAULT
-from services.ai_assistant import (
-    AI_PROMPT_TEMPLATES, AIReplyWorker, DEFAULT_SYSTEM_PROMPT,
-    build_chat_messages, resolve_system_prompt,
-)
+from services.ai_assistant import AIReplyWorker, build_chat_messages, running_requests
+from services.ai_prompts import PROMPT_NAMES, load_prompts, prompt_settings
 from services.stats_service import summarize_usage
 from services.ai_credentials import CredentialError, read_api_key
 from widgets.app_ui import toolbar_icon
@@ -125,10 +123,11 @@ class AIReplyDialog(QDialog):
 
     def __init__(self, settings, on_paste_text,
                  *, target_hwnd=None, target_focus_hwnd=None,
-                 remembered_target=None, parent=None):
+                 remembered_target=None, parent=None, on_save_prompt=None):
         super().__init__(parent)
         self.settings = settings or {}
         self.on_paste_text = on_paste_text
+        self.on_save_prompt = on_save_prompt
         self.remembered_target = None
         if remembered_target:
             hwnd, focus, owner = remembered_target
@@ -142,6 +141,7 @@ class AIReplyDialog(QDialog):
         self._target_timer.setInterval(120)
         self._target_timer.timeout.connect(self._capture_paste_target)
         self.finished.connect(self._target_timer.stop)
+        self.finished.connect(self._discard_reply)
         self._worker = None
 
         self.setWindowTitle('AI 辅助回复')
@@ -156,13 +156,14 @@ class AIReplyDialog(QDialog):
         layout.addWidget(self.query_edit)
 
         prompt_row = QHBoxLayout()
-        prompt_row.addWidget(QLabel('回复风格提示词:'))
+        prompt_row.addWidget(QLabel('提示词模板'))
         self.prompt_combo = QComboBox(self)
-        default_prompt = resolve_system_prompt(self.settings.get('ai_system_prompt'))
-        self.prompt_combo.addItem('默认提示词（设置）', default_prompt)
-        for name, tpl in AI_PROMPT_TEMPLATES:
-            self.prompt_combo.addItem(name, tpl)
-        self.prompt_combo.currentIndexChanged.connect(self._on_prompt_template_changed)
+        self._default_prompt_id, self._saved_prompts = load_prompts(self.settings)
+        self._draft_prompts = self._saved_prompts.copy()
+        for key, name in PROMPT_NAMES.items():
+            suffix = '（默认）' if key == self._default_prompt_id else ''
+            self.prompt_combo.addItem(name + suffix, key)
+        self.prompt_combo.setCurrentIndex(self.prompt_combo.findData(self._default_prompt_id))
         prompt_row.addWidget(self.prompt_combo, 1)
         self.toggle_prompt_btn = QPushButton('查看/微调提示词')
         self.toggle_prompt_btn.setCheckable(True)
@@ -171,10 +172,22 @@ class AIReplyDialog(QDialog):
         layout.addLayout(prompt_row)
 
         self.prompt_edit = QPlainTextEdit(self)
-        self.prompt_edit.setMaximumHeight(72)
-        self.prompt_edit.setPlainText(default_prompt)
-        self.prompt_edit.hide()
+        self.prompt_edit.setMinimumHeight(self.fontMetrics().lineSpacing() * 6)
+        self.prompt_edit.setPlaceholderText('请输入本次回复使用的提示词')
         layout.addWidget(self.prompt_edit)
+        save_row = QHBoxLayout()
+        self.prompt_note = QLabel('未保存的微调仅在本次窗口有效。')
+        self.prompt_note.setObjectName('helperText')
+        save_row.addWidget(self.prompt_note, 1)
+        self.save_prompt_btn = QPushButton('保存到当前模板')
+        self.save_prompt_btn.setAutoDefault(False)
+        self.save_prompt_btn.clicked.connect(self._save_prompt)
+        save_row.addWidget(self.save_prompt_btn)
+        layout.addLayout(save_row)
+        self.prompt_combo.currentIndexChanged.connect(self._on_prompt_template_changed)
+        self.prompt_edit.textChanged.connect(self._prompt_changed)
+        self._on_prompt_template_changed()
+        self._toggle_prompt_editor(False)
 
         action_row = QHBoxLayout()
         self.generate_btn = QPushButton('AI 生成建议回复')
@@ -219,11 +232,37 @@ class AIReplyDialog(QDialog):
         layout.addLayout(bottom_row)
 
     def _on_prompt_template_changed(self):
-        prompt = self.prompt_combo.currentData() or DEFAULT_SYSTEM_PROMPT
-        self.prompt_edit.setPlainText(prompt)
+        self.prompt_edit.setPlainText(self._draft_prompts[self.prompt_combo.currentData()])
+        self._prompt_changed()
+
+    def _prompt_changed(self):
+        key = self.prompt_combo.currentData()
+        text = self.prompt_edit.toPlainText()
+        self._draft_prompts[key] = text
+        self.save_prompt_btn.setEnabled(bool(text.strip()) and text.strip() != self._saved_prompts[key])
+        self.prompt_note.setText('未保存的微调仅在本次窗口有效。')
+
+    def _save_prompt(self):
+        key = self.prompt_combo.currentData()
+        text = self._draft_prompts[key].strip()
+        if not self.on_save_prompt or not text:
+            return
+        updated = {**self._saved_prompts, key: text}
+        if self.on_save_prompt(prompt_settings(self._default_prompt_id, updated)):
+            self._saved_prompts = updated
+            self.save_prompt_btn.setEnabled(False)
+            self.prompt_note.setText(f'已保存到「{PROMPT_NAMES[key]}」。')
+        else:
+            self.prompt_note.setText('保存失败，微调内容已保留，可重试。')
 
     def _toggle_prompt_editor(self, visible):
-        self.prompt_edit.setVisible(bool(visible))
+        self.prompt_edit.setVisible(visible)
+        self.prompt_note.setVisible(visible)
+        self.save_prompt_btn.setVisible(visible and self.on_save_prompt is not None)
+
+    def _discard_reply(self):
+        if self._worker is not None:
+            self._worker.requestInterruption()
 
     def _generate_reply(self):
         if not self.settings.get('ai_enabled', False):
@@ -235,15 +274,23 @@ class AIReplyDialog(QDialog):
             return
         if self._worker is not None:
             return
+        app = QApplication.instance()
+        if running_requests(app) or app.property('quickreply_exiting'):
+            self.status_label.setText('上一条请求尚未结束，请稍后再试。')
+            return
         try:
             api_key = read_api_key(self.settings)
         except CredentialError as error:
             QMessageBox.warning(self, 'API Key 无法读取', str(error))
             return
+        if not self.prompt_edit.toPlainText().strip():
+            self.toggle_prompt_btn.setChecked(True)
+            self.prompt_edit.setFocus()
+            self.prompt_note.setText('请填写提示词或选择其他模板。')
+            return
         messages = build_chat_messages(query, self.prompt_edit.toPlainText())
         self.generate_btn.setEnabled(False)
         self.status_label.setText('正在调用模型生成建议，请稍候…')
-        app = QApplication.instance()
         worker = self._worker = AIReplyWorker(
             (self.settings.get('ai_base_url') or '').strip() or AI_BASE_URL_DEFAULT,
             api_key,

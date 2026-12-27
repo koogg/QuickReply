@@ -1,13 +1,13 @@
 import os
-import re
+from contextlib import ExitStack
+from copy import deepcopy
 import tempfile
 from datetime import datetime, time, timedelta
-from html import unescape
 from pathlib import Path
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QTimer, QThread
 from PyQt6.QtWidgets import (
-    QMessageBox, QFileDialog, QDialog, QVBoxLayout, QHBoxLayout,
+    QProgressDialog, QWidget, QMessageBox, QFileDialog, QDialog, QVBoxLayout, QHBoxLayout,
     QListWidget, QListWidgetItem, QPushButton, QLabel, QDialogButtonBox,
 )
 
@@ -16,43 +16,59 @@ from config import (
     MEDIA_BASE_DIR, TRASH_DIR,
 )
 from services.archive_service import (
-    empty_trash_dir, export_backup_zip, import_backup_zip,
+    collect_media, empty_trash_dir, export_backup_zip, import_backup_zip,
     inspect_backup_zip, list_backup_files, list_trash_files,
     restore_trash_file, trash_backup_file,
 )
 from services.ai_credentials import KEY_FIELDS, LEGACY_KEY, protect_settings, strip_credentials
+from services.import_service import (
+    IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE, merge_imported_groups,
+    merge_imported_settings, restore_settings,
+)
 from services.data_store import (
-    DataValidationError, IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE,
+    DataValidationError,
     atomic_write_json, build_document, load_json_document,
-    merge_imported_groups, rotate_backups,
+    rotate_backups,
 )
 from services.media_paths import MEDIA_SUBDIRECTORIES, resolve_media_path
+from services.media_references import MEDIA_REFERENCE_RE, media_value
 from utils import logger
 
 
-MEDIA_REFERENCE_RE = re.compile(
-    r'''\b(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+))''',
-    re.IGNORECASE,
-)
+class ArchiveWorker(QThread):
+    error = None
+
+    def __init__(self, action):
+        super().__init__()
+        self.action = action
+
+    def run(self):
+        try:
+            self.result = self.action()
+        except Exception as exc:
+            self.error = exc
 
 
-LOCAL_SETTINGS = frozenset({
-    'trigger_type', 'trigger_key', 'double_key',
-    'dock_enabled', 'dock_position', 'dock_width', 'dock_height', 'dock_hotkey', 'dock_group_filter',
-    'floating_search_enabled', 'startup_enabled',
-    'backup_enabled', 'backup_time', 'backup_keep', 'window_geometry',
-})
-
-
-def _merge_imported_settings(current, incoming):
-    preserved = LOCAL_SETTINGS
-    if any(current.get(key) for key in KEY_FIELDS):
-        preserved = preserved | {'ai_base_url'}
-    return {
-        **current,
-        **{key: value for key, value in strip_credentials(incoming or {}).items()
-           if key not in preserved},
-    }
+def run_archive(parent, title, action):
+    if not isinstance(parent, QWidget):
+        return action()
+    progress = QProgressDialog(title, '', 0, 0, parent)
+    progress.setWindowTitle('数据管理')
+    progress.setCancelButton(None)
+    progress.setMinimumDuration(0)
+    worker = ArchiveWorker(action)
+    worker.finished.connect(progress.accept)
+    parent._archive_busy = True
+    try:
+        worker.start()
+        progress.exec()
+    finally:
+        worker.wait()
+        progress.deleteLater()
+        parent._archive_busy = False
+    if worker.error:
+        raise worker.error
+    return worker.result
 
 
 class DataManagerMixin:
@@ -111,7 +127,7 @@ class DataManagerMixin:
         if getattr(self, '_data_write_blocked', False):
             QMessageBox.warning(
                 self, '数据保存已阻止',
-                '原数据文件加载失败。为避免覆盖原文件，请先导入一份有效数据。'
+                '原数据文件加载失败。请先重命名保留原文件，再导入有效数据。'
             )
             return False
 
@@ -119,6 +135,9 @@ class DataManagerMixin:
             protected = protect_settings(settings)
             document = build_document(data, group_order, protected)
             atomic_write_json(DATA_FILE, document)
+            if getattr(self, '_usage_dirty', False):
+                self._usage_timer.stop()
+                self._usage_dirty = False
             if LEGACY_KEY in settings:
                 for field in KEY_FIELDS:
                     settings.pop(field, None)
@@ -168,7 +187,7 @@ class DataManagerMixin:
         self._backup_next_time = self._compute_next_backup_time()
 
     def _do_scheduled_backup(self):
-        if getattr(self, '_data_write_blocked', False) or not os.path.exists(DATA_FILE):
+        if not self._flush_pending_stats() or getattr(self, '_data_write_blocked', False) or not os.path.exists(DATA_FILE):
             return
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         backup_path = os.path.join(BACKUP_DIR, f'Date_backup_{timestamp}.json')
@@ -179,7 +198,12 @@ class DataManagerMixin:
         except (OSError, ValueError) as e:
             logger.error('定时备份失败: %s', e)
 
+    def _flush_pending_stats(self):
+        return not getattr(self, '_usage_dirty', False) or self._flush_usage()
+
     def _create_pre_action_snapshot(self):
+        if not self._flush_pending_stats():
+            return None
         source = self._data_file_path()
         if getattr(self, '_data_write_blocked', False) or not source:
             return None
@@ -216,6 +240,43 @@ class DataManagerMixin:
             except Exception as e:
                 QMessageBox.warning(self, '导出失败', str(e))
 
+    def _prepare_import(self):
+        if getattr(self, '_paste_target_hwnd', None):
+            QMessageBox.warning(self, '操作已暂停', '请等待当前粘贴任务完成。')
+            return False
+        source = self._data_file_path()
+        if not source:
+            return True
+        if getattr(self, '_data_write_blocked', False):
+            QMessageBox.warning(self, '请先保留原文件',
+                                f'请将无法读取的 {source} 重命名后再恢复，避免覆盖原文件。')
+            return False
+        if self._create_pre_action_snapshot():
+            return True
+        QMessageBox.warning(self, '操作已停止', '无法创建操作前快照，请检查磁盘空间和备份目录权限。')
+        return False
+
+    def _commit_import(self, data, order, settings):
+        blocked = getattr(self, '_data_write_blocked', False)
+        self._data_write_blocked = False
+        try:
+            if not self._save_document(data, order, settings):
+                self._data_write_blocked = blocked
+                return False
+        except Exception:
+            self._data_write_blocked = blocked
+            raise
+        self.data, self.group_order, self.settings = data, order, settings
+        return True
+
+    def _refresh_import(self, old_settings):
+        if hasattr(self, "search_warmup"):
+            self.search_warmup.rebuild()
+        self.refresh_group_list()
+        self.refresh_entry_list()
+        if self.settings != old_settings and hasattr(self, 'apply_settings'):
+            self.apply_settings(old_settings, self.settings)
+
     def import_data(self, *, include_settings=False):
         path, _ = QFileDialog.getOpenFileName(
             self, '导入数据', '', 'JSON文件 (*.json)')
@@ -235,30 +296,16 @@ class DataManagerMixin:
                     if conflict_strategy is None:
                         return
 
-                previous_data = self.data
-                previous_group_order = self.group_order
-                previous_settings = self.settings
-                previous_write_blocked = getattr(
-                    self, '_data_write_blocked', False
-                )
-                self.data, self.group_order, _ = merge_imported_groups(
-                    self.data,
-                    self.group_order,
-                    imported_data,
-                    imported_order,
-                    conflict_strategy,
-                )
-                if include_settings:
-                    self.settings = _merge_imported_settings(self.settings, obj['settings'])
-                self._data_write_blocked = False
-                if not self.save_data():
-                    self.data = previous_data
-                    self.group_order = previous_group_order
-                    self.settings = previous_settings
-                    self._data_write_blocked = previous_write_blocked
+                if not self._prepare_import():
                     return
-                self.refresh_group_list()
-                self.refresh_entry_list()
+                data, order, _ = merge_imported_groups(
+                    self.data, self.group_order, imported_data, imported_order, conflict_strategy,
+                )
+                old = self.settings
+                settings = merge_imported_settings(old, obj['settings']) if include_settings else old
+                if not self._commit_import(data, order, settings):
+                    return
+                self._refresh_import(old)
                 new_group_count = len(imported_data) - len(conflicts)
                 if conflicts:
                     action = (
@@ -286,11 +333,20 @@ class DataManagerMixin:
             return
         try:
             document = self._export_document(include_settings)
-            media_count = export_backup_zip(path, document, MEDIA_BASE_DIR)
+            _, missing = run_archive(self, '正在核对附件…', lambda: collect_media(document['data'], MEDIA_BASE_DIR))
+            if missing and QMessageBox.question(
+                self, '附件不完整', f'缺少 {len(missing)} 个附件：\n' + '\n'.join(missing[:20]) +
+                '\n是否继续导出不完整的 ZIP？', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+            media_count = run_archive(self, '正在打包附件…', lambda: export_backup_zip(
+                path, document, MEDIA_BASE_DIR, allow_missing=bool(missing)))
+
             scope = '话术和设置' if include_settings else '话术'
             QMessageBox.information(
                 self, '导出成功',
-                f'{scope}已导出到 {path}\n共打包 {media_count} 个关联附件。',
+                f'{scope}已导出到 {path}\n共打包 {media_count} 个关联附件，缺失 {len(missing)} 个。',
             )
         except Exception as e:
             QMessageBox.warning(self, '导出失败', str(e))
@@ -302,7 +358,7 @@ class DataManagerMixin:
         if not path:
             return
         try:
-            doc, _ = inspect_backup_zip(path, MEDIA_BASE_DIR)
+            doc, _ = run_archive(self, '正在检查备份…', lambda: inspect_backup_zip(path, MEDIA_BASE_DIR))
             conflicts = [name for name in doc.get('data', {}) if name in self.data]
             conflict_strategy = None
             if conflicts:
@@ -310,28 +366,22 @@ class DataManagerMixin:
                 if conflict_strategy is None:
                     return
 
-            self._create_pre_action_snapshot()
-            previous_data = self.data
-            previous_group_order = self.group_order
-            previous_settings = self.settings
-            previous_write_blocked = getattr(self, '_data_write_blocked', False)
-
-            merged_data, merged_order, imported_settings, conflicts, copied = import_backup_zip(
-                path, self.data, self.group_order, MEDIA_BASE_DIR, conflict_strategy,
-            )
-            self.data = merged_data
-            self.group_order = merged_order
-            if include_settings:
-                self.settings = _merge_imported_settings(self.settings, imported_settings)
-            self._data_write_blocked = False
-            if not self.save_data():
-                self.data = previous_data
-                self.group_order = previous_group_order
-                self.settings = previous_settings
-                self._data_write_blocked = previous_write_blocked
+            if not self._prepare_import():
                 return
-            self.refresh_group_list()
-            self.refresh_entry_list()
+            old = self.settings
+            data, order = deepcopy(self.data), list(self.group_order)
+            with ExitStack() as rollback:
+                merged, groups, incoming, _, copied = run_archive(
+                    self, '正在解压并核对附件…', lambda: import_backup_zip(
+                        path, data, order, MEDIA_BASE_DIR, conflict_strategy,
+                        rollback=rollback, expected=doc,
+                    ),
+                )
+                settings = merge_imported_settings(old, incoming) if include_settings else old
+                if not self._commit_import(merged, groups, settings):
+                    return
+                rollback.pop_all()
+            self._refresh_import(old)
             summary = '数据已导入。' if include_settings else '话术已导入，本机设置已保留。'
             QMessageBox.information(self, '导入成功', f'{summary}共还原/复制 {copied} 个媒体文件。')
         except Exception as e:
@@ -381,23 +431,14 @@ class DataManagerMixin:
             )
             if confirm != QMessageBox.StandardButton.Yes:
                 return
-            self._create_pre_action_snapshot()
-            restored_settings = strip_credentials(obj['settings'])
-            if any(self.settings.get(key) for key in KEY_FIELDS):
-                restored_settings['ai_base_url'] = self.settings.get('ai_base_url', '')
-            for key in KEY_FIELDS:
-                if key in self.settings:
-                    restored_settings[key] = self.settings[key]
-            previous_write_blocked = getattr(self, '_data_write_blocked', False)
-            self._data_write_blocked = False
-            if self._save_document(obj['data'], obj['group_order'], restored_settings):
-                self.data, self.group_order, self.settings = obj['data'], obj['group_order'], restored_settings
-                self.refresh_group_list()
-                self.refresh_entry_list()
+            if not self._prepare_import():
+                return
+            restored_settings = restore_settings(self.settings, obj['settings'])
+            old = self.settings
+            if self._commit_import(obj['data'], obj['group_order'], restored_settings):
+                self._refresh_import(old)
                 QMessageBox.information(dialog, '恢复成功', '已从所选备份恢复数据。')
                 dialog.accept()
-            else:
-                self._data_write_blocked = previous_write_blocked
 
         def _do_delete():
             current = lst.currentItem()
@@ -599,7 +640,7 @@ class DataManagerMixin:
             for entries in data.values():
                 for entry in entries:
                     for match in MEDIA_REFERENCE_RE.finditer(entry.get('html_content', '')):
-                        value = unescape(next(filter(None, match.groups()), ''))
+                        value = media_value(match)
                         candidate = resolve_media_path(base, value, must_exist=True)
                         if candidate:
                             referenced.add(Path(candidate))

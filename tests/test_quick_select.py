@@ -29,7 +29,7 @@ def test_single_click_defers_one_paste_with_original_focus(qapp):
     assert parent.paste_calls == [
         (
             '<p>单击发送</p>',
-            {'target_hwnd': 20, 'target_focus_hwnd': 21},
+            {'target_hwnd': 20, 'target_focus_hwnd': 21, 'usage_entry': parent.data['默认组'][0]},
         )
     ]
 
@@ -212,7 +212,7 @@ def test_shortcut_buttons_share_paste_flow_in_quick_select_and_right_dock(qapp):
     qapp.processEvents()
     assert not popup.isVisible()
     assert parent.paste_calls == [
-        ('<p>第一条</p>', {'target_hwnd': 20, 'target_focus_hwnd': 21}),
+        ('<p>第一条</p>', {'target_hwnd': 20, 'target_focus_hwnd': 21, 'usage_entry': parent.data['默认组'][2]}),
     ]
 
     dock = FloatingSearchWidget(parent)
@@ -221,7 +221,7 @@ def test_shortcut_buttons_share_paste_flow_in_quick_select_and_right_dock(qapp):
     assert dock.shortcut_bar.isVisible()
     dock.shortcut_bar.row.itemAt(1).widget().click()
     assert parent.paste_calls[-1] == (
-        '<p>第二条</p>', {'target_hwnd': 30, 'target_focus_hwnd': 31},
+        '<p>第二条</p>', {'target_hwnd': 30, 'target_focus_hwnd': 31, 'usage_entry': parent.data['默认组'][1]},
     )
     dock.set_orientation('底部')
     assert not dock.shortcut_bar.isVisible()

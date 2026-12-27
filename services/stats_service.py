@@ -1,8 +1,19 @@
 """纯本地使用次数与每日发送统计服务。"""
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
-from utils import get_entry_preview
+from services.search_service import get_entry_preview
+
+
+def record_entry_usage(entry):
+    """递增话术使用次数并记录最近使用时间。"""
+    if not isinstance(entry, dict):
+        return
+    current = entry.get('use_count', 0)
+    if isinstance(current, bool) or not isinstance(current, int) or current < 0:
+        current = 0
+    entry['use_count'] = current + 1
+    entry['last_used_at'] = datetime.now().isoformat(timespec='seconds')
 
 
 def record_daily_send(settings, *, today=None, keep_days=60):

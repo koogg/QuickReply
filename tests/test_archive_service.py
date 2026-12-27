@@ -13,7 +13,8 @@ from services.archive_service import (
     restore_trash_file,
     trash_backup_file,
 )
-from services.data_store import DataValidationError, IMPORT_CONFLICT_APPEND, build_document
+from services.data_store import DataValidationError, build_document
+from services.import_service import IMPORT_CONFLICT_APPEND
 
 
 def test_export_and_import_full_zip_preserves_media_and_handles_conflicts(tmp_path):

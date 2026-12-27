@@ -13,7 +13,8 @@ from services.group_tree import format_group_display
 from widgets.entry_actions import ShortcutBar
 from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
 from widgets.theme import SEARCH_HINT
-from utils import iter_matching_entries, split_search_terms
+from widgets.search_input import SearchDelay
+from services.search_service import iter_matching_entries, split_search_terms
 from services.window_activation import get_focused_window
 
 
@@ -73,7 +74,6 @@ class QuickSelectPopup(QWidget):
         self.search_action = self.search_edit.addAction(toolbar_icon('quick'), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self._on_search)
         self._composing = False
         self.search_edit.installEventFilter(self)
         self.search_edit.returnPressed.connect(self._send_current)
@@ -114,6 +114,7 @@ class QuickSelectPopup(QWidget):
         right_layout.setSpacing(2)
         self.entry_list = EntryListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list, numbered=True))
+        self._search_delay = SearchDelay(self.search_edit, self.entry_list, self._on_search)
         self.entry_list.labelClicked.connect(self.search_edit.setText)
         self.entry_list.itemClicked.connect(self._send_entry)
         header = QHBoxLayout()
@@ -204,6 +205,8 @@ class QuickSelectPopup(QWidget):
 
     def _send_current(self):
         if not self._composing:
+            if self._search_delay.isActive():
+                self._search_delay.flush()
             self._send_entry(self.entry_list.currentItem())
 
     def eventFilter(self, obj, event):
@@ -220,10 +223,14 @@ class QuickSelectPopup(QWidget):
             if Qt.Key.Key_1 <= key <= Qt.Key.Key_9:
                 digit_idx = key - Qt.Key.Key_1
                 if (mods & Qt.KeyboardModifier.AltModifier) or obj is self.entry_list:
+                    if self._search_delay.isActive():
+                        self._search_delay.flush()
                     if digit_idx < self.entry_list.count():
                         self._send_entry(self.entry_list.item(digit_idx))
                     return True
             if obj is self.search_edit and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                if self._search_delay.isActive():
+                    self._search_delay.flush()
                 step = 1 if key == Qt.Key.Key_Down else -1
                 row = max(0, min(self.entry_list.currentRow() + step, self.entry_list.count() - 1))
                 self.entry_list.setCurrentRow(row)
@@ -256,8 +263,7 @@ class QuickSelectPopup(QWidget):
         if idx < 0 or idx >= len(entries):
             return
         html = entries[idx].get('html_content', '')
-        if hasattr(self.parent_app, 'record_entry_usage'):
-            self.parent_app.record_entry_usage(group, idx)
+        entry = entries[idx]
         target_hwnd = self.target_hwnd
         target_focus_hwnd = self.target_focus_hwnd
         self.close()
@@ -266,6 +272,7 @@ class QuickSelectPopup(QWidget):
             0,
             lambda: self.parent_app._do_paste_text(
                 html,
+                usage_entry=entry,
                 target_hwnd=target_hwnd,
                 target_focus_hwnd=target_focus_hwnd,
             ),

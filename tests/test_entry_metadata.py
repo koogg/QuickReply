@@ -1,7 +1,7 @@
 import pytest
 from PyQt6.QtWidgets import QMainWindow
 
-import utils
+from services import search_service
 from main_window import KefuHelperApp
 from services.data_store import DataValidationError, build_document, migrate_document
 from widgets.editor import RichHuashuEditDialog
@@ -62,18 +62,18 @@ def test_title_preview_and_search_with_pinyin(monkeypatch):
         'html_content': '<p>请先核对订单号</p>',
         'tags': ['常规'],
     }
-    assert utils.get_entry_preview(entry, 4) == '售后退款...'
+    assert search_service.get_entry_preview(entry, 4) == '售后退款...'
     variants = {
         '请先核对订单号': ('qxhdddh', 'qingxianheduidingdanhao'),
         '售后退款指南': ('shtkzn', 'shouhoutuikuanzhinan'),
         '常规': ('cg', 'changgui'),
     }
-    monkeypatch.setattr(utils, 'PINYIN_AVAILABLE', True)
-    monkeypatch.setattr(utils, 'get_pinyin_variants', lambda text: variants.get(text, ('', '')))
+    monkeypatch.setattr(search_service, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'get_pinyin_variants', lambda text: variants.get(text, ('', '')))
 
-    assert utils.entry_matches(entry, '退款指南')
-    assert utils.entry_matches(entry, 'shtkzn')
-    assert utils.entry_matches(entry, 'shouhoutuikuan')
+    assert search_service.entry_matches(entry, '退款指南')
+    assert search_service.entry_matches(entry, 'shtkzn')
+    assert search_service.entry_matches(entry, 'shouhoutuikuan')
 
 
 def test_editor_exposes_title_color_and_pinned(qapp):

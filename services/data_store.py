@@ -1,57 +1,17 @@
 import json
 import os
 import tempfile
-from copy import deepcopy
-from datetime import time
 
-from config import (
-    BACKUP_KEEP_DEFAULT, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_TIME_DEFAULT,
-)
 from services.group_tree import ordered_groups
-from services.process_matcher import dock_targets
+from services.settings_service import normalize_settings
 
 
 CURRENT_SCHEMA_VERSION = 1
 LEGACY_SCHEMA_VERSION = 0
-IMPORT_CONFLICT_REPLACE = 'replace'
-IMPORT_CONFLICT_APPEND = 'append'
 
 
 class DataValidationError(ValueError):
     """数据文件结构或版本不受当前程序支持。"""
-
-
-def merge_imported_groups(existing_data, existing_order, imported_data,
-                          imported_order, conflict_strategy=None):
-    """合并导入分组，返回新的 data、group_order 和同名分组列表。"""
-    conflicts = [name for name in imported_data if name in existing_data]
-    if conflicts and conflict_strategy not in {
-        IMPORT_CONFLICT_REPLACE, IMPORT_CONFLICT_APPEND,
-    }:
-        raise ValueError('存在同名分组时必须指定替换或追加策略')
-
-    merged_data = deepcopy(existing_data)
-    merged_order = list(existing_order)
-    ordered_imports = []
-    seen = set()
-    for name in list(imported_order) + list(imported_data):
-        if name in imported_data and name not in seen:
-            ordered_imports.append(name)
-            seen.add(name)
-
-    for name in ordered_imports:
-        entries = deepcopy(imported_data[name])
-        if name in merged_data:
-            if conflict_strategy == IMPORT_CONFLICT_REPLACE:
-                merged_data[name] = entries
-            else:
-                merged_data[name] = list(merged_data[name]) + entries
-        else:
-            merged_data[name] = entries
-            if name not in merged_order:
-                merged_order.append(name)
-
-    return merged_data, ordered_groups(merged_order), conflicts
 
 
 def _validate_string_list(value, field_name):
@@ -103,26 +63,6 @@ def validate_document(document):
         raise DataValidationError('settings 必须是对象')
 
 
-def _normalize_backup_settings(settings):
-    settings = dict(settings)
-    if 'backup_enabled' in settings and not isinstance(settings['backup_enabled'], bool):
-        settings['backup_enabled'] = False
-    if 'backup_time' in settings:
-        try:
-            hour, minute = map(int, settings['backup_time'].split(':'))
-            settings['backup_time'] = time(hour, minute).isoformat(timespec='minutes')
-        except (AttributeError, ValueError):
-            settings['backup_time'] = BACKUP_TIME_DEFAULT
-    if 'backup_keep' in settings:
-        keep = settings['backup_keep']
-        try:
-            keep = int(keep) if type(keep) in (int, str) else BACKUP_KEEP_DEFAULT
-        except ValueError:
-            keep = BACKUP_KEEP_DEFAULT
-        settings['backup_keep'] = min(BACKUP_KEEP_MAX, max(BACKUP_KEEP_MIN, keep))
-    return settings
-
-
 def migrate_document(document):
     """迁移旧格式，并规范化当前程序使用的备份设置。"""
     if not isinstance(document, dict):
@@ -149,13 +89,15 @@ def migrate_document(document):
         raise DataValidationError(f'缺少从数据版本 {version} 开始的迁移步骤')
     validate_document(migrated)
     data = migrated['data']
+    if any('_pinyin' in entry for entries in data.values() for entry in entries):
+        data = migrated['data'] = {
+            group: [{k: v for k, v in entry.items() if k != '_pinyin'} for entry in entries]
+            for group, entries in data.items()
+        }
     migrated['group_order'] = ordered_groups([
         *(name for name in migrated['group_order'] if name in data), *data,
     ])
-    migrated['settings'] = _normalize_backup_settings(migrated['settings'])
-    settings = migrated['settings']
-    if 'dock_filter_mode' in settings:
-        settings['dock_filter_mode'], settings['dock_target_processes'] = dock_targets(settings)
+    migrated['settings'] = normalize_settings(migrated['settings'])
     return migrated
 
 

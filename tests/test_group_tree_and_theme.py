@@ -88,7 +88,8 @@ def test_order_restores_contiguous_branches_and_allows_deep_paths():
 
 
 def test_loaded_and_imported_deep_groups_stay_with_their_branch():
-    from services.data_store import merge_imported_groups, migrate_document
+    from services.data_store import migrate_document
+    from services.import_service import merge_imported_groups
 
     document = migrate_document({
         'data': {'A': [], 'Z': [], 'A/B': [], 'A/B/C': []},

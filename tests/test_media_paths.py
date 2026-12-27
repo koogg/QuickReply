@@ -147,6 +147,7 @@ def test_paste_queue_executes_in_order_and_stops_on_failure(tmp_path, monkeypatc
             pasted.append(('html', mime.text()))
         return succeeds
 
+    monkeypatch.setattr(controller, '_with_focus', controller._deliver_key)
     controller._paste_ctrl_v = record_paste
     controller._do_paste_text(
         '<p>甲</p>'

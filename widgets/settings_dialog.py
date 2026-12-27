@@ -1,7 +1,7 @@
-from PyQt6.QtCore import Qt, QSize, QTime
+from PyQt6.QtCore import Qt, QSize, QTime, QSignalBlocker
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
+    QInputDialog, QMessageBox, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QCheckBox,
     QDialogButtonBox, QWidget, QSpinBox, QGroupBox,
     QPushButton, QTimeEdit, QLineEdit, QScrollArea, QFrame,
     QPlainTextEdit, QTabWidget, QFormLayout, QListWidget
@@ -13,8 +13,9 @@ from config import (
     SETTINGS_DOCK_WIDTH_DEFAULT, SETTINGS_DOCK_WIDTH_MAX,
     SETTINGS_DOCK_WIDTH_MIN,
 )
-from services.ai_assistant import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
+from services.ai_prompts import BUILTINS, CUSTOM, PROMPT_NAMES, load_prompts, prompt_settings
 from services.ai_credentials import CredentialError, LEGACY_KEY, read_api_key
+from services.settings_service import valid_ai_url
 from services.process_matcher import dock_targets, normalize_process_list
 from widgets.dock_apps import choose_open_app
 from widgets.hotkey_edit import HotkeyLineEdit
@@ -85,6 +86,7 @@ class SettingsDialog(QDialog):
         self.resize(670, 570)
         self.settings = settings.copy() if settings else {}
         self.parent_app = parent_app
+        self.reload_requested = False
 
         outer_layout = QVBoxLayout(self)
         outer_layout.setSpacing(8)
@@ -264,25 +266,32 @@ class SettingsDialog(QDialog):
             self.ai_key_edit.setToolTip(str(error))
         self._initial_api_key = self.ai_key_edit.text()
         ai_layout.addRow('API Key', self.ai_key_edit)
+        selected, self._prompt_texts = load_prompts(self.settings)
         self.ai_template_combo = QComboBox()
-        for name, tpl in AI_PROMPT_TEMPLATES:
-            self.ai_template_combo.addItem(name, tpl)
-        self.ai_template_combo.addItem('自定义提示词', '__custom__')
-        current_prompt = resolve_system_prompt(self.settings.get('ai_system_prompt'))
-        tpl_idx = self.ai_template_combo.findData(current_prompt)
-        if tpl_idx >= 0:
-            self.ai_template_combo.setCurrentIndex(tpl_idx)
-        else:
-            self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
-        self.ai_template_combo.currentIndexChanged.connect(self._on_ai_template_changed)
-        ai_layout.addRow('提示词模板', self.ai_template_combo)
+        for key, name in PROMPT_NAMES.items():
+            self.ai_template_combo.addItem(name, key)
+        self.ai_template_combo.setCurrentIndex(self.ai_template_combo.findData(selected))
+        template_row = QHBoxLayout()
+        template_row.addWidget(self.ai_template_combo, 1)
+        self.reset_prompt_btn = QPushButton('恢复原文')
+        self.reset_prompt_btn.clicked.connect(self._reset_template)
+        template_row.addWidget(self.reset_prompt_btn)
+        self.copy_prompt_btn = QPushButton('复制到模板…')
+        self.copy_prompt_btn.clicked.connect(self._copy_custom_prompt)
+        template_row.addWidget(self.copy_prompt_btn)
+        ai_layout.addRow('默认模板', template_row)
 
         self.ai_prompt_edit = QPlainTextEdit()
-        self.ai_prompt_edit.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
-        self.ai_prompt_edit.setPlaceholderText('定义 AI 客服的角色、语气、字数与边界要求')
-        self.ai_prompt_edit.setPlainText(current_prompt)
+        self.ai_prompt_edit.setMinimumHeight(self.fontMetrics().lineSpacing() * 8)
+        self.ai_prompt_edit.setPlaceholderText('输入自定义提示词，或选择一套内置模板微调')
+        ai_layout.addRow('模板内容', self.ai_prompt_edit)
+        self.prompt_hint = QLabel()
+        self.prompt_hint.setWordWrap(True)
+        self.prompt_hint.setObjectName('helperText')
+        ai_layout.addRow('', self.prompt_hint)
+        self.ai_template_combo.currentIndexChanged.connect(self._on_ai_template_changed)
         self.ai_prompt_edit.textChanged.connect(self._on_ai_prompt_edited)
-        ai_layout.addRow('默认提示词', self.ai_prompt_edit)
+        self._on_ai_template_changed()
 
         ai_inner.addRow(self.ai_fields_widget)
         ai.addWidget(ai_box)
@@ -314,26 +323,49 @@ class SettingsDialog(QDialog):
         self._on_trigger_type_changed(self.trigger_combo.currentText())
         self._on_dock_pos_changed(self.dock_pos_combo.currentText())
         self._on_ai_enabled_changed(self.ai_enabled_check.isChecked())
+        self._initial_form = self.get_settings()
 
     def _on_ai_enabled_changed(self, enabled):
         self.ai_fields_widget.setVisible(bool(enabled))
 
     def _on_ai_template_changed(self):
-        data = self.ai_template_combo.currentData()
-        if data and data != '__custom__':
-            self.ai_prompt_edit.blockSignals(True)
-            self.ai_prompt_edit.setPlainText(data)
-            self.ai_prompt_edit.blockSignals(False)
+        key = self.ai_template_combo.currentData()
+        with QSignalBlocker(self.ai_prompt_edit):
+            self.ai_prompt_edit.setPlainText(self._prompt_texts[key])
+        self.reset_prompt_btn.setVisible(key != CUSTOM)
+        self.copy_prompt_btn.setVisible(key == CUSTOM)
+        self._on_ai_prompt_edited()
 
     def _on_ai_prompt_edited(self):
-        text = self.ai_prompt_edit.toPlainText().strip()
-        idx = self.ai_template_combo.findData(text)
-        self.ai_template_combo.blockSignals(True)
-        if idx >= 0:
-            self.ai_template_combo.setCurrentIndex(idx)
-        else:
-            self.ai_template_combo.setCurrentIndex(self.ai_template_combo.count() - 1)
-        self.ai_template_combo.blockSignals(False)
+        key = self.ai_template_combo.currentData()
+        text = self.ai_prompt_edit.toPlainText()
+        self._prompt_texts[key] = text
+        changed = key != CUSTOM and text.strip() != BUILTINS[key]
+        self.reset_prompt_btn.setEnabled(changed)
+        self.copy_prompt_btn.setEnabled(bool(text.strip()))
+        prefix = '已微调。' if changed else ''
+        self.prompt_hint.setText(prefix + '可切换模板分别编辑。点「确定」保存全部修改，并将当前模板设为默认。')
+
+    def _reset_template(self):
+        key = self.ai_template_combo.currentData()
+        if key in BUILTINS:
+            # 一次替换保留撤销记录，取消设置也不会写盘。
+            self.ai_prompt_edit.selectAll()
+            self.ai_prompt_edit.insertPlainText(BUILTINS[key])
+
+    def _copy_custom_prompt(self):
+        names = [PROMPT_NAMES[key] for key in BUILTINS]
+        name, ok = QInputDialog.getItem(self, '复制自定义提示词', '选择目标模板（保留自定义原文）', names, 0, False)
+        if not ok:
+            return
+        key = next(k for k in BUILTINS if PROMPT_NAMES[k] == name)
+        if self._prompt_texts[key] != BUILTINS[key] and QMessageBox.question(
+            self, '确认替换', f'「{name}」已有微调，是否用自定义内容替换？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self._prompt_texts[key] = self._prompt_texts[CUSTOM]
+        self.ai_template_combo.setCurrentIndex(self.ai_template_combo.findData(key))
 
     def _open_usage_stats(self):
         if self.parent_app is not None and hasattr(self.parent_app, 'open_usage_stats_dialog'):
@@ -342,6 +374,13 @@ class SettingsDialog(QDialog):
     def _open_data_management(self):
         if self.parent_app is None:
             return
+        if self.get_settings() != self._initial_form and QMessageBox.question(
+            self, '尚有未保存设置', '导入设置或恢复备份成功后会重新加载设置并放弃未保存的修改，继续吗？',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        original = self.parent_app.settings
         dialog = QDialog(self)
         dialog.setWindowIcon(toolbar_icon('data'))
         dialog.setWindowTitle('数据管理')
@@ -369,7 +408,13 @@ class SettingsDialog(QDialog):
             row = QHBoxLayout(section)
             for label, callback in actions:
                 button = QPushButton(label)
-                button.clicked.connect(callback)
+                def run_action(_checked=False, action=callback):
+                    action()
+                    if self.parent_app.settings is not original and self.parent_app.settings != original:
+                        self.reload_requested = True
+                        dialog.accept()
+
+                button.clicked.connect(run_action)
                 row.addWidget(button)
             layout.addWidget(section)
         close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
@@ -377,6 +422,8 @@ class SettingsDialog(QDialog):
         layout.addWidget(close)
         dialog.exec()
         dialog.deleteLater()
+        if self.reload_requested:
+            self.reject()
 
     # ---- 视图联动 -----------------------------------------------------
 
@@ -405,6 +452,23 @@ class SettingsDialog(QDialog):
         self.trigger_form.setRowVisible(self.double_key_combo, trigger_type == '双击按键')
         self.trigger_form.setRowVisible(self.mouse_info, trigger_type == '鼠标中键')
 
+    def accept(self):
+        for key, text in self._prompt_texts.items():
+            if key == CUSTOM and self.ai_template_combo.currentData() != CUSTOM:
+                continue
+            if not text.strip():
+                self.ai_template_combo.setCurrentIndex(self.ai_template_combo.findData(key))
+                self.findChild(QTabWidget).setCurrentIndex(2)
+                self.ai_prompt_edit.setFocus()
+                QMessageBox.warning(self, '提示词为空', f'请填写「{PROMPT_NAMES[key]}」的内容后再保存。')
+                return
+        url = self.ai_base_url_edit.text().strip()
+        if self.ai_enabled_check.isChecked() and url and not valid_ai_url(url):
+            QMessageBox.warning(self, '接口地址无效', '请填写包含主机名的 HTTP 或 HTTPS 接口地址。')
+            self.ai_base_url_edit.setFocus()
+            return
+        super().accept()
+
     def get_settings(self):
         dk_map = {'左Ctrl': '<ctrl>', '右Ctrl': '<ctrl_r>', '左Alt': '<alt>',
                   '右Alt': '<alt_r>', '左Shift': '<shift>', '右Shift': '<shift_r>'}
@@ -427,7 +491,7 @@ class SettingsDialog(QDialog):
             'ai_enabled': self.ai_enabled_check.isChecked(),
             'ai_base_url': self.ai_base_url_edit.text().strip() or AI_BASE_URL_DEFAULT,
             'ai_model': self.ai_model_edit.text().strip() or AI_MODEL_DEFAULT,
-            'ai_system_prompt': self.ai_prompt_edit.toPlainText().strip() or DEFAULT_SYSTEM_PROMPT,
+            **prompt_settings(self.ai_template_combo.currentData(), self._prompt_texts),
         }
         if self.ai_key_edit.text() != self._initial_api_key:
             result[LEGACY_KEY] = self.ai_key_edit.text().strip()

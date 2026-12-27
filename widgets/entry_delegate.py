@@ -5,7 +5,7 @@ from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
 
 from widgets.theme import current_theme_colors
 from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
-from utils import get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview
+from services.search_service import get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview
 
 
 def make_entry_list_item(match, terms, preview_length, *, group_role, show_group,

@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import QMainWindow
 
 import widgets.search_widget as search
 from main_window import KefuHelperApp
+from widgets import dock_tracker
 from services.data_store import build_document, load_json_document, migrate_document
 from services.process_matcher import matches_process_filter, normalize_process_list
 
@@ -75,10 +76,10 @@ def test_right_dock_group_browser_and_pin_state(qapp, monkeypatch, tmp_path):
         IsIconic=lambda h: False,
         IsWindowVisible=lambda h: True,
     )
-    monkeypatch.setattr(search, 'win32gui', api)
-    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *args: False)
-    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda h: (1, 999999))
-    monkeypatch.setattr(search, 'get_window_process_name', lambda h: 'notepad.exe')
+    monkeypatch.setattr(dock_tracker, 'win32gui', api)
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda *args: False)
+    monkeypatch.setattr(dock_tracker.win32process, 'GetWindowThreadProcessId', lambda h: (1, 999999))
+    monkeypatch.setattr(dock_tracker, 'get_window_process_name', lambda h: 'notepad.exe')
 
     dock.update_position()
     assert dock._standby_hidden is True

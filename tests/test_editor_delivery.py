@@ -122,6 +122,7 @@ def test_reply_reaches_receiving_editor(
         received.append('发送回车')
         return True
 
+    monkeypatch.setattr(window, '_with_focus', window._deliver_key)
     monkeypatch.setattr(window, '_paste_ctrl_v', paste_to_receiver)
     monkeypatch.setattr(window, '_send_enter_key', record_enter)
     popup = QuickSelectPopup(window)

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from services import clipboard_service
 from widgets import paste_controller
 
 
@@ -35,7 +36,7 @@ def test_paste_requires_original_focus_before_sending(monkeypatch, restore_focus
         '_ctypes',
         SimpleNamespace(
             windll=SimpleNamespace(
-                user32=SimpleNamespace(),
+                user32=SimpleNamespace(GetClipboardSequenceNumber=lambda: 42),
                 kernel32=SimpleNamespace(),
             )
         ),
@@ -56,7 +57,20 @@ def test_paste_requires_original_focus_before_sending(monkeypatch, restore_focus
     monkeypatch.setattr(paste_controller, 'target_focus_restored', focus_restored)
     monkeypatch.setattr(paste_controller, 'send_ctrl_v', send)
 
-    assert controller._paste_ctrl_v() is restore_focus
+    controller._paste_sequence_id = 1
+    controller._clipboard_version = paste_controller.clipboard_sequence()
+    monkeypatch.setattr(controller, '_target_available', lambda gui: True)
+    failures = []
+    monkeypatch.setattr(controller, '_abort_paste', failures.append)
+    monkeypatch.setattr(controller, '_run_next_paste_operation', lambda seq: None)
+
+    def schedule(delay, callback):
+        fake_time.sleep(delay / 1000)
+        callback()
+
+    monkeypatch.setattr(paste_controller, 'QTimer', SimpleNamespace(singleShot=schedule))
+    controller._with_focus(1, False, 0)
+    assert bool(failures) is not restore_focus
 
     if restore_focus:
         assert fake_time.now >= 0.1
@@ -90,7 +104,7 @@ def test_build_paste_operations_preserves_line_breaks_without_sending_early(html
 
 
 def test_legacy_reply_break_outside_attachment_link(tmp_path, monkeypatch):
-    from utils import normalize_legacy_reply_breaks
+    from services.search_service import normalize_legacy_reply_breaks
 
     monkeypatch.chdir(tmp_path)
     attachment = tmp_path / 'media_files' / 'files' / '[分段].txt'
@@ -112,8 +126,24 @@ def test_clipboard_snapshot_and_restore(qapp):
 
     clipboard = QApplication.clipboard()
     clipboard.setText('原始订单号12345')
-    snapshot = paste_controller.PasteControllerMixin._snapshot_clipboard()
+    snapshot = clipboard_service.snapshot_clipboard()
     clipboard.setText('被话术覆盖的文本')
     assert clipboard.text() == '被话术覆盖的文本'
-    paste_controller.PasteControllerMixin._restore_clipboard(snapshot)
+    clipboard_service.restore_clipboard(snapshot)
     assert clipboard.text() == '原始订单号12345'
+
+
+def test_queue_rejects_switched_focus_and_cancels_remaining_tasks():
+    from services.paste_queue import PasteQueue, PasteTask
+
+    a, b, c = (PasteTask([('html', text)], 10, 11, None) for text in 'ABC')
+    queue = PasteQueue(a)
+    with pytest.raises(ValueError):
+        queue.append(PasteTask([], 10, 12, None))
+    queue.append(b)
+    queue.append(c)
+    assert queue.complete(success=True) is b
+    assert queue.complete(success=False) is None
+    assert not queue.pending
+    with pytest.raises(ValueError):
+        queue.append(a)

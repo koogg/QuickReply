@@ -3,15 +3,15 @@ import os
 
 import pytest
 
+from services.import_service import (
+    IMPORT_CONFLICT_APPEND, IMPORT_CONFLICT_REPLACE, merge_imported_groups, merge_imported_settings,
+)
 from services.data_store import (
     CURRENT_SCHEMA_VERSION,
     DataValidationError,
-    IMPORT_CONFLICT_APPEND,
-    IMPORT_CONFLICT_REPLACE,
     atomic_write_json,
     build_document,
     load_json_document,
-    merge_imported_groups,
     migrate_document,
     rotate_backups,
 )
@@ -27,8 +27,8 @@ def test_imported_settings_preserve_local_keys_and_their_endpoint():
         'dock_enabled': False, 'ai_base_url': 'https://local.example/v1',
         'ai_api_key_dpapi': 'local-credential',
     }
-    assert data_manager._merge_imported_settings(current, incoming) == {**current, 'theme': 'dark'}
-    assert data_manager._merge_imported_settings({}, incoming) == {
+    assert merge_imported_settings(current, incoming) == {**current, 'theme': 'dark'}
+    assert merge_imported_settings({}, incoming) == {
         'theme': 'dark', 'ai_base_url': 'https://incoming.example/v1',
     }
     assert 'theme' not in current
@@ -462,6 +462,7 @@ def test_import_cancel_keeps_memory_and_does_not_save(tmp_path, monkeypatch):
 
 def test_import_different_group_succeeds_without_conflict_prompt(
         tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     imported_path = tmp_path / 'import-new-group.json'
     imported_path.write_text(
         json.dumps(
@@ -497,7 +498,7 @@ def test_import_different_group_succeeds_without_conflict_prompt(
         def _ask_import_conflict_strategy(self, _conflicts):
             raise AssertionError('不同名分组不应弹出冲突选择')
 
-        def save_data(self):
+        def _save_document(self, data, order, settings):
             self.saved = True
             return True
 

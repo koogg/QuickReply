@@ -4,13 +4,8 @@ from datetime import date, timedelta
 
 import pytest
 
-from services.ai_assistant import (
-    AI_PROMPT_TEMPLATES,
-    DEFAULT_SYSTEM_PROMPT,
-    build_chat_messages,
-    request_ai_reply,
-    resolve_system_prompt,
-)
+from services.ai_assistant import build_chat_messages, request_ai_reply
+from services.ai_prompts import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
 from services.stats_service import clear_usage_stats, record_daily_send, summarize_usage
 from services.ai_credentials import strip_credentials
 from widgets.settings_dialog import SettingsDialog
@@ -114,7 +109,7 @@ def test_export_sanitizes_api_key_and_dialogs_render(qapp):
     assert ai_dlg.findChild(QListWidget) is None
     assert ai_dlg.prompt_edit.toPlainText() == DEFAULT_SYSTEM_PROMPT
     assert ai_dlg.prompt_combo.count() == 1 + len(AI_PROMPT_TEMPLATES)
-    ai_dlg.prompt_combo.setCurrentIndex(2)
+    ai_dlg.prompt_combo.setCurrentIndex(ai_dlg.prompt_combo.findData('brief'))
     assert ai_dlg.prompt_edit.toPlainText() == AI_PROMPT_TEMPLATES[1][1]
     ai_dlg.deleteLater()
 

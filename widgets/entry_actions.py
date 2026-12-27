@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
 
 from config import ENTRY_COLORS
 from services.entry_management import ordered_shortcuts
-from utils import get_entry_preview, truncate_preview
+from services.search_service import get_entry_preview, truncate_preview
 
 
 def add_color_choices(combo):

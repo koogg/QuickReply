@@ -6,55 +6,12 @@ import urllib.request
 
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
-AI_PROMPT_TEMPLATES = (
-    (
-        '电商客服标准回复',
-        '你是一名专业、热情的电商客服。请根据客户提供的信息回答问题；'
-        '语气亲切自然、条理清晰、控制在2~4句话内；如涉及未给出的价格、库存或特殊承诺，'
-        '请提示需要人工核实，不要编造信息。',
-    ),
-    (
-        '简洁高效直接回复',
-        '你是专业客服。请用简练、礼貌的中文直接回答客户问题，'
-        '不寒暄、不啰嗦，必要时分点说明；信息不足时请提示人工确认。',
-    ),
-    (
-        '售后安抚与处理',
-        '你是资深售后客服。请先简短安抚客户情绪，再根据已知信息说明可行的处理步骤；'
-        '不得擅自承诺赔付、退款或未确认的退换货政策。',
-    ),
-    (
-        '售前导购促单',
-        '你是热情专业的售前顾问。请根据已知信息解答产品卖点、规格、优惠或发货问题，'
-        '语气积极友好并适当引导下单咨询；不确定的参数请提示人工核实。',
-    ),
-)
-
-DEFAULT_SYSTEM_PROMPT = AI_PROMPT_TEMPLATES[0][1]
-
-_OLD_BUILTIN_PROMPTS = (
-    '你是一名专业、热情的电商客服。请优先依据【本地话术库参考】回答客户问题；'
-    '语气亲切自然、条理清晰、控制在2~4句话内；如涉及未给出的价格、库存或特殊承诺，'
-    '请提示需要人工核实，不要编造信息。',
-    '你是专业客服。请直接提取【本地话术库参考】中的核心结论，用最简练礼貌的中文回复客户，'
-    '不寒暄、不啰嗦，必要时分点说明；未在参考中覆盖的内容请提示人工确认。',
-    '你是资深售后客服。请先简短共情安抚客户情绪，再优先依据【本地话术库参考】给出清晰的'
-    '退换货、物流核查或处理步骤；严禁擅自承诺参考话术之外的赔付或退款方案。',
-    '你是热情专业的售前顾问。请结合【本地话术库参考】解答产品卖点、规格、优惠或发货问题，'
-    '语气积极友好并适当引导下单咨询；不确定的参数请提示人工核实。',
-)
-_PROMPT_UPDATES = dict(zip(_OLD_BUILTIN_PROMPTS, (body for _, body in AI_PROMPT_TEMPLATES)))
-
-
-def resolve_system_prompt(prompt):
-    """更新历史内置模板，保留自定义提示词。"""
-    text = (prompt or '').strip() or DEFAULT_SYSTEM_PROMPT
-    return _PROMPT_UPDATES.get(text, text)
+from services.ai_prompts import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
 
 
 def build_chat_messages(query, system_prompt=''):
     return [
-        {'role': 'system', 'content': resolve_system_prompt(system_prompt)},
+        {'role': 'system', 'content': (system_prompt or '').strip() or DEFAULT_SYSTEM_PROMPT},
         {'role': 'user', 'content': (query or '').strip()},
     ]
 
@@ -123,10 +80,16 @@ class AIReplyWorker(QThread):
     @pyqtSlot()
     def wait_for_shutdown(self):
         # Qt 在对象销毁时会断开这个槽。
+        self.requestInterruption()
         self.wait()
 
     def run(self):
         reply, err = request_ai_reply(
             self.base_url, self.api_key, self.model, self.messages,
         )
-        self.finished_reply.emit(reply, err)
+        if not self.isInterruptionRequested():
+            self.finished_reply.emit(reply, err)
+
+
+def running_requests(app):
+    return [worker for worker in app.findChildren(AIReplyWorker) if worker.isRunning()]

@@ -6,6 +6,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon
 
 from main_window import KefuHelperApp
+from widgets import dock_tracker
 
 
 class DockTestWindow(KefuHelperApp):
@@ -319,7 +320,11 @@ def test_right_dock_row_fills_input_and_hover_button_sends_exact_row(qapp, monke
     window.data['演示'].extend({'html_content': '长正文' * 50} for _ in range(24))
     calls = []
     usage = []
-    monkeypatch.setattr(window, '_do_paste_text', lambda html, **kwargs: calls.append((html, kwargs)))
+    def submit(html, usage_entry, **kwargs):
+        calls.append((html, kwargs))
+        usage.append(usage_entry)
+
+    monkeypatch.setattr(window, '_do_paste_text', submit)
     monkeypatch.setattr(window, 'record_entry_usage', lambda group, idx: usage.append((group, idx)))
     dock = FloatingSearchWidget(window)
     dock.show()
@@ -347,13 +352,13 @@ def test_right_dock_row_fills_input_and_hover_button_sends_exact_row(qapp, monke
     assert view.currentRow() == 0
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
     assert calls == [('第二条话术', {'target_hwnd': 100, 'target_focus_hwnd': 200, 'auto_enter': True})]
-    assert usage == [('演示', 1)]
+    assert usage == [window.data['演示'][1]]
 
     first_row = view.visualItemRect(view.item(0))
     hover(first_row)
     QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=first_row.center())
     assert calls[-1] == ('测试话术', {'target_hwnd': 100, 'target_focus_hwnd': 200, 'auto_enter': False})
-    assert usage[-1] == ('演示', 0) and len(usage) == 2
+    assert usage[-1] is window.data['演示'][0] and len(usage) == 2
     QTest.keyClick(view, Qt.Key.Key_Return)
     QTest.keyClick(view, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
     QTest.keyClick(view, Qt.Key.Key_2)
@@ -410,9 +415,9 @@ def test_own_window_does_not_replace_external_target(qapp, monkeypatch):
     widget.last_tracked_focus_hwnd = 100
     api = SimpleNamespace(GetForegroundWindow=lambda: 5, IsWindow=lambda hwnd: True,
                           IsIconic=lambda hwnd: False, IsWindowVisible=lambda hwnd: True)
-    monkeypatch.setattr(search, 'win32gui', api)
-    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *args: False)
-    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, os.getpid()))
+    monkeypatch.setattr(dock_tracker, 'win32gui', api)
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda *args: False)
+    monkeypatch.setattr(dock_tracker.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, os.getpid()))
     widget.update_position()
     assert (widget.last_tracked_hwnd, widget.last_tracked_focus_hwnd) == (99, 100)
 
@@ -424,15 +429,15 @@ def test_dock_raises_once_when_chat_returns_to_foreground(qapp, monkeypatch):
 
     foreground = 0
     modal = None
-    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+    monkeypatch.setattr(dock_tracker, 'win32gui', SimpleNamespace(
         GetForegroundWindow=lambda: foreground,
         IsWindow=lambda hwnd: bool(hwnd), IsWindowVisible=lambda hwnd: True, IsIconic=lambda hwnd: False,
     ))
-    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *_: False)
-    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId',
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda *_: False)
+    monkeypatch.setattr(dock_tracker.win32process, 'GetWindowThreadProcessId',
                         lambda hwnd: (1, os.getpid() if hwnd == 5 else os.getpid() + 1))
-    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
-    monkeypatch.setattr(search, 'QApplication', SimpleNamespace(activeModalWidget=lambda: modal))
+    monkeypatch.setattr(dock_tracker, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
+    monkeypatch.setattr(dock_tracker, 'QApplication', SimpleNamespace(activeModalWidget=lambda: modal))
     raised = []
     monkeypatch.setattr(search.FloatingSearchWidget, 'raise_', lambda self: raised.append(foreground))
 
@@ -470,17 +475,17 @@ def test_lost_target_hides_dock_until_an_eligible_window_returns(qapp, monkeypat
                            dock_target_processes=['weixin.exe'])
     foreground = None
     valid = True
-    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+    monkeypatch.setattr(dock_tracker, 'win32gui', SimpleNamespace(
         GetForegroundWindow=lambda: foreground,
         IsWindow=lambda hwnd: hwnd != 99 or valid or invalid_state != 'closed',
         IsWindowVisible=lambda hwnd: hwnd != 99 or valid or invalid_state != 'hidden',
         IsIconic=lambda hwnd: hwnd == 99 and not valid and invalid_state == 'minimized',
     ))
-    monkeypatch.setattr(search, 'is_shell_surface_window', lambda hwnd, api: hwnd == 10)
-    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, 999999))
-    monkeypatch.setattr(search, 'get_window_process_name',
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda hwnd, api: hwnd == 10)
+    monkeypatch.setattr(dock_tracker.win32process, 'GetWindowThreadProcessId', lambda hwnd: (1, 999999))
+    monkeypatch.setattr(dock_tracker, 'get_window_process_name',
                         lambda hwnd: 'weixin.exe' if hwnd == 101 else 'notepad.exe')
-    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *args: hwnd + 1)
+    monkeypatch.setattr(dock_tracker, 'get_focused_window', lambda hwnd, *args: hwnd + 1)
 
     dock = search.FloatingSearchWidget(window)
     dock.show()
@@ -516,14 +521,14 @@ def test_pin_keeps_dock_visible_and_unlocked_handle_can_move_it(qapp, monkeypatc
 
     foreground = 0
     minimized = False
-    monkeypatch.setattr(search, 'win32gui', SimpleNamespace(
+    monkeypatch.setattr(dock_tracker, 'win32gui', SimpleNamespace(
         GetForegroundWindow=lambda: foreground,
         IsWindow=lambda hwnd: bool(hwnd), IsWindowVisible=lambda hwnd: True,
         IsIconic=lambda hwnd: hwnd == 99 and minimized,
     ))
-    monkeypatch.setattr(search, 'is_shell_surface_window', lambda *_: False)
-    monkeypatch.setattr(search.win32process, 'GetWindowThreadProcessId', lambda _: (1, os.getpid() + 1))
-    monkeypatch.setattr(search, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda *_: False)
+    monkeypatch.setattr(dock_tracker.win32process, 'GetWindowThreadProcessId', lambda _: (1, os.getpid() + 1))
+    monkeypatch.setattr(dock_tracker, 'get_focused_window', lambda hwnd, *_: hwnd + 1)
     dock = search.FloatingSearchWidget()
     dock.show()
     original = dock.screen().availableGeometry().topLeft() + QPoint(10, 10)
@@ -579,7 +584,7 @@ def test_native_minimize_clears_target_and_keeps_only_pinned_dock(qapp, monkeypa
 
     if qapp.platformName() != 'windows':
         pytest.skip('需要 Windows 原生窗口')
-    monkeypatch.setattr(search.win32gui, 'GetForegroundWindow', lambda: 0)
+    monkeypatch.setattr(dock_tracker.win32gui, 'GetForegroundWindow', lambda: 0)
     target = QWidget()
     target.show()
     dock = search.FloatingSearchWidget()
@@ -589,12 +594,12 @@ def test_native_minimize_clears_target_and_keeps_only_pinned_dock(qapp, monkeypa
     hwnd = int(target.winId())
     dock.last_tracked_hwnd = hwnd
     qapp.processEvents()
-    assert search.is_visible_window(hwnd, search.win32gui) and dock.isVisible()
+    assert dock_tracker.is_visible_window(hwnd, dock_tracker.win32gui) and dock.isVisible()
 
     target.showMinimized()
     qapp.processEvents()
     dock.update_position()
-    assert search.win32gui.IsIconic(hwnd)
+    assert dock_tracker.win32gui.IsIconic(hwnd)
     assert dock.isVisible() == pinned and dock.last_tracked_hwnd is None
     assert dock.pin_btn.isChecked() == pinned
     assert dock.position_timer.isActive()
@@ -602,3 +607,75 @@ def test_native_minimize_clears_target_and_keeps_only_pinned_dock(qapp, monkeypa
     target.close()
     dock.deleteLater()
     target.deleteLater()
+
+
+def test_process_filter_cache_checks_identity_settings_and_expiry(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from widgets.search_widget import FloatingSearchWidget
+
+    dock = FloatingSearchWidget()
+    dock.parent_app = SimpleNamespace(settings={
+        'dock_filter_mode': 'custom', 'dock_target_processes': ['chat.exe'],
+    })
+    clock = [0]
+    calls = []
+    monkeypatch.setattr(dock_tracker, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(dock_tracker, 'get_window_process_name',
+                        lambda hwnd: calls.append(hwnd) or 'chat.exe')
+    assert dock._matches_target(1, 2) and dock._matches_target(1, 2)
+    assert calls == [1]
+    assert dock._matches_target(1, 3)
+    assert dock._matches_target(2, 3)
+    dock.parent_app.settings['dock_target_processes'].clear()
+    assert not dock._matches_target(2, 3)
+    assert calls == [1, 1, 2, 2]
+    clock[0] = 1.0
+    assert not dock._matches_target(2, 3)
+    assert calls == [1, 1, 2, 2, 2]
+    dock.stop_dock()
+    assert dock._filter_cache is None
+    dock.deleteLater()
+
+
+def test_dock_standby_resumes_and_refreshes_focus(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from widgets.search_widget import FloatingSearchWidget
+
+    monkeypatch.setattr(dock_tracker, 'win32gui', SimpleNamespace(
+        GetForegroundWindow=lambda: 42, IsWindow=lambda _: True, IsIconic=lambda _: False,
+        IsWindowVisible=lambda _: True))
+    monkeypatch.setattr(dock_tracker, 'win32process', SimpleNamespace(
+        GetWindowThreadProcessId=lambda _: (1, 999999)))
+    monkeypatch.setattr(dock_tracker, 'is_shell_surface_window', lambda *_: False)
+    focused = iter([52, 53, 54])
+    monkeypatch.setattr(dock_tracker, 'get_focused_window', lambda *_: next(focused))
+    monkeypatch.setattr(dock_tracker, 'window_frame', lambda _: None)
+    dock = FloatingSearchWidget()
+    dock.show()
+    assert dock.last_tracked_focus_hwnd == 52
+    dock._hide_until_target()
+    assert dock.position_timer.interval() == dock.STANDBY_MS
+    dock.update_position()
+    assert dock.isVisible() and dock.position_timer.interval() == dock.TRACK_MS
+    assert dock.last_tracked_focus_hwnd == 53
+    dock.update_position()
+    assert dock.last_tracked_focus_hwnd == 54
+    dock.stop_dock()
+    dock.deleteLater()
+
+
+def test_negative_origin_scaled_secondary_display():
+    from types import SimpleNamespace
+    from PyQt6.QtCore import QPoint, QRect
+    from widgets.dock_geometry import logical_rect, resized_rect
+
+    frame = SimpleNamespace(left=-2250, top=150, right=-1050, bottom=1050)
+    rect = logical_rect(frame, (-2400, 0), QPoint(-1600, 0), 1.5)
+    assert rect == QRect(-1500, 100, 800, 600)
+    with pytest.raises(ValueError):
+        logical_rect(frame, (0, 0), QPoint(), 0)
+    original = QRect(-1500, 100, 200, 500)
+    area = QRect(-1600, 0, 1600, 800)
+    expanded = resized_rect(original, area, -1, True, QPoint(-1000, 1000))
+    assert expanded == QRect(-1600, 100, 300, 700)
+    assert expanded.right() == original.right()

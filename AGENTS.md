@@ -25,24 +25,38 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
 ## 3. 目录说明
 
 - `main.py`：应用入口、工作目录、异常处理、单实例和 Qt 事件循环。
-- `main_window.py`：主窗口、托盘与应用编排、多级分组管理、话术 CRUD、搜索结果定位与批量整理、AI 和使用统计入口。
+- `main_window.py`：主窗口组装、全局监听、分组及话术列表、话术 CRUD、搜索定位、批量整理、AI 和统计入口。
 - `config.py`：版本号、路径与延迟常量、20 种预设标记色。
-- `utils.py`：日志、资源路径、HTML 摘要，以及主窗口、快选窗和吸附面板共用的多关键词匹配、拼音缓存与常用排序。
+- `utils.py`：统一日志、资源路径和应用图标。
 - `listeners/`：全局键鼠监听（`HotKeyListenerThread`），用于呼出快选窗和切换吸附。
 - `widgets/`：
+  - `group_actions.py`：多级分组对话框、菜单及分支操作。
+  - `tray_controller.py`：托盘菜单、主窗口显隐及退出协调。
+  - `settings_controller.py`：保存设置、按变更范围应用热键、吸附、启动、备份及外观。
   - `editor.py`：富文本与附件编辑器（标题、标记色、置顶和普通换行）。
   - `entry_delegate.py`：构造和绘制共用话术列表项，处理彩色标签的点击搜索、置顶标记、`1~9` 序号与关键词高亮。
   - `entry_actions.py`：批量编辑、快捷短语排序弹窗和共用快捷短语栏。
+  - `search_input.py`：输入防抖和分批准备运行时拼音缓存。
   - `quick_select.py`：全局快速选择弹窗（`QuickSelectPopup`）。
-  - `search_widget.py`：底部和右侧吸附、分组记忆、拖动和位置锁定、尺寸保存、目标窗口跟随、行内直发及 AI 入口。
+  - `search_widget.py`：吸附栏界面、分组记忆、拖动和位置锁定、尺寸保存与键鼠事件。
+  - `dock_tracker.py`：前台窗口、焦点、进程筛选、吸附层级及待机状态。
+  - `dock_geometry.py`：混合 DPI 多显示器坐标、工作区限制和边缘缩放。
+  - `dock_results.py`：右侧列表与底部菜单的检索、展示、填入和直发。
   - `dock_apps.py`：从已打开的外部窗口中选择自定义吸附应用。
-  - `paste_controller.py`：有序粘贴富文本、剪贴板图片数据和文件列表，处理末尾回车、目标焦点和剪贴板恢复。旧话术正文中的 `[分段]` 按普通换行处理。
+  - `paste_controller.py`：同目标任务排队、异步焦点确认、剪贴板变化检测及有序粘贴富文本、剪贴板图片数据和文件列表，处理末尾回车、目标焦点和剪贴板恢复。旧话术正文中的 `[分段]` 按普通换行处理。
   - `data_manager.py`：JSON 和 ZIP 导入导出、仅话术迁移、操作前快照、历史备份恢复及可恢复删除、回收区管理与定时备份。
   - `settings_dialog.py`：带图标的「快捷与通用」「吸附」「AI 辅助」「数据与备份」四个设置分页，按一行一项排布。
   - `stats_ai_dialogs.py`：本机使用统计（`UsageStatsDialog`），AI 草稿生成、编辑、填入、手动直发及目标窗口的会话内记忆（`AIReplyDialog`）。
   - `theme.py`、`app_ui.py`、`title_bar.py`、`hotkey_edit.py`、`iconfont_paths.py`：主题样式、应用级托盘生命周期设置、SVG 图标缓存、自定义标题栏与热键录入框。
 - `services/`：可测试的纯业务与平台服务层：
-  - `data_store.py`：schema v1 校验、v0 迁移、原子写入、导入合并与备份轮转。
+  - `data_store.py`：schema v1 校验、v0 迁移、原子写入与备份轮转。
+  - `settings_service.py`：配置校验、旧设置兼容和变化范围判定。
+  - `import_service.py`：分组合并、设置迁移及历史恢复的本机凭据保护。
+  - `startup.py`：当前用户开机启动注册表设置。
+  - `search_service.py`：正文提取、拼音缓存、多关键词查询、常用排序与匹配预览。
+  - `paste_queue.py`：同目标话术排队、容量限制及失败取消。
+  - `clipboard_service.py`：Windows 剪贴板版本号和 Qt 格式快照与恢复。
+  - `media_references.py`：备份、清理和粘贴共用的 HTML 媒体属性解析。
   - `media_paths.py`：媒体相对路径规范化与目录边界校验。
   - `archive_service.py`：ZIP 打包及解包校验、历史备份列表及可恢复删除、媒体回收区还原与清空。
   - `group_tree.py`：多级分组路径展示、分支排序、移动、重命名与删除。
@@ -50,7 +64,8 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
   - `process_matcher.py`：外部应用枚举、进程名识别、自定义吸附应用默认列表、旧过滤模式迁移与匹配。
   - `window_activation.py`、`window_filters.py`：目标焦点恢复、`SendInput` `Ctrl+V`/`Enter` 与 Shell 窗口过滤。
   - `stats_service.py`：本机每日及累计发送计数汇总与清理。
-  - `ai_assistant.py`：内置 4 套客服提示词模板与 OpenAI 兼容异步请求。
+  - `ai_prompts.py`：4 套内置客服提示词、独立微调、自定义提示词及历史原文升级。
+  - `ai_assistant.py`：OpenAI 兼容异步请求。
   - `ai_credentials.py`：当前 Windows 用户范围内的 DPAPI 加密、解密与备份凭据清理。
 - `tests/`：pytest 单元测试与离屏 UI 回归测试。
 - `Date.json`：本地业务数据和用户设置。
@@ -86,6 +101,7 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
 - 历史话术的 `hotkey` 字段仅原样保留，新增话术不创建该字段。
 - `shortcut_order` 是话术的可选非负整数。缺失时不显示在快捷短语栏。同序号按分组及组内原顺序排列，用户调整短语栏时重新编号。
 - 新增持久化字段必须提供安全默认值，并兼容字段缺失的旧数据。
+- AI 模板使用 ai_prompt_template 标识默认模板，ai_prompt_overrides 仅保存各模板的修改及自定义正文，ai_system_prompt 保留默认正文供旧版读取。旧数据按完整内置原文匹配，其他内容原样保留为自定义。AI 回复窗口仅显式点击保存才持久化当前模板。
 - 缺少 `dock_target_processes` 时使用内置默认应用列表。已保存的列表和显式空列表按原值读取。旧白名单迁到 `custom`，旧黑名单模式回到 `all` 并清空旧排除条目。
 - `dock_group_filter` 记住右侧吸附栏分组。分组已不存在时，界面回到「全部分组」。
 - 可解析到媒体目录的正文插图统一作为图片数据单独粘贴，保留普通附件的文件格式与操作顺序。旧设置 `paste_images_as_bitmap` 的值不影响粘贴。图片读取失败时终止队列，直发回车只能排在成功的粘贴操作之后。
@@ -137,7 +153,7 @@ QuickReply 是一个 Windows 本地快捷回复桌面工具，用于管理多级
 - AI 草稿请求发送客户问题和提示词。话术存储与搜索在本机运行。网页输入框吸附、主窗口行内填入/直发和云端 Embedding 向量库目前属于待评估方案。
 - 仅支持 Windows，依赖系统剪贴板、窗口句柄、`GetGUIThreadInfo`/`QueryFullProcessImageNameW` 与模拟按键。
 - 数据仍使用单个 `Date.json`（`schema_version = 1`），具备校验、v0 迁移、原子写入、操作前快照与完整 ZIP 媒体打包迁移；如未来引入不兼容的树结构或 SQLite，仍需显式升级 schema 与迁移脚本。
-- pytest 覆盖数据迁移、归档与恢复、搜索和话术整理、吸附配置与窗口生命周期、主题、粘贴队列及 AI 草稿。最近一次完整离屏回归为 175 项通过、4 项跳过，跳过项需要 Windows 原生窗口环境。
+- pytest 覆盖数据迁移、归档与恢复、搜索和话术整理、吸附配置与窗口生命周期、主题、粘贴队列及 AI 草稿。原生窗口、前台焦点和客户端接收行为另在 Windows 测试会话中验证。
 
 ## 7. 后续开发注意事项
 

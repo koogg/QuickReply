@@ -1,103 +1,44 @@
-import os
-import sys
 import uuid
-import winreg
 
-from PyQt6.QtCore import QItemSelectionModel, QSignalBlocker, QSize, Qt
+from PyQt6.QtCore import QTimer, QItemSelectionModel, QSignalBlocker, QSize, Qt
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget,
-    QListWidgetItem, QPushButton, QLabel, QInputDialog,
-    QMessageBox, QSplitter, QSystemTrayIcon, QMenu,
-    QLineEdit, QApplication, QAbstractItemView, QDialog,
-    QComboBox, QDialogButtonBox, QFormLayout
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton,
+    QLabel, QInputDialog, QMessageBox, QSplitter, QMenu, QLineEdit, QApplication,
+    QAbstractItemView, QDialog,
 )
-from PyQt6.QtGui import QAction, QIcon
+from PyQt6.QtGui import QIcon
 
-from config import (
-    APP_AUTHOR, APP_NAME, APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH,
-    SETTINGS_DOCK_POSITION_DEFAULT,
-)
-from utils import (
-    invalidate_entry_pinyin_cache, iter_matching_entries, logger, record_entry_usage, split_search_terms,
+from config import APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH, SETTINGS_DOCK_POSITION_DEFAULT
+from utils import logger
+from services.search_service import (
+    invalidate_entry_pinyin_cache, iter_matching_entries, split_search_terms,
 )
 from listeners.hotkey_listener import HotKeyListenerThread
 from services.entry_management import (
-    edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order, transfer_entries,
+    edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order,
+    transfer_entries,
 )
-from services.group_tree import (
-    GROUP_SEP, delete_group_tree, format_group_display,
-    group_sibling_positions, insert_subgroup_order, move_group_block, rename_group_tree,
-    reparent_group_tree,
-    split_group_path,
-)
-from services.stats_service import clear_usage_stats, record_daily_send
+from services.group_tree import format_group_display, group_sibling_positions
+from services.stats_service import clear_usage_stats, record_daily_send, record_entry_usage
+from widgets.search_input import SearchDelay, SearchWarmup
 from widgets.app_ui import toolbar_icon
 from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
 from widgets.entry_actions import BatchEntryDialog, ShortcutOrderDialog
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
-from widgets.theme import SEARCH_HINT, apply_theme
+from widgets.theme import SEARCH_HINT
 from widgets.editor import RichHuashuEditDialog
 from widgets.quick_select import QuickSelectPopup
 from widgets.search_widget import FloatingSearchWidget
 from widgets.title_bar import CustomTitleBar
-from widgets.settings_dialog import SettingsDialog
 from widgets.data_manager import DataManagerMixin
 from widgets.paste_controller import PasteControllerMixin
+from widgets.group_actions import GroupActionsMixin
+from widgets.tray_controller import TrayControllerMixin
+from widgets.settings_controller import SettingsControllerMixin
 
 
-class AddGroupDialog(QDialog):
-    """选择任意现有分组作为直接父级。"""
-
-    def __init__(self, groups, parent=None, *, default_parent='', moving_name=None):
-        super().__init__(parent)
-        self.setWindowTitle('移动分组' if moving_name is not None else '新建分组')
-        self.setWindowIcon(toolbar_icon('group'))
-        self.setMinimumWidth(320)
-
-        layout = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(8)
-
-        self.parent_combo = QComboBox(self)
-        self.parent_combo.addItem('无（顶层分组）', '')
-        self.parent_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.parent_combo.setMinimumContentsLength(16)
-        for g in groups:
-            self.parent_combo.addItem(g, g)
-            self.parent_combo.setItemData(self.parent_combo.count() - 1, g, Qt.ItemDataRole.ToolTipRole)
-        if default_parent:
-            idx = self.parent_combo.findData(default_parent)
-            self.parent_combo.setCurrentIndex(max(0, idx))
-        form.addRow('所属分组:', self.parent_combo)
-
-        self.name_edit = QLineEdit(self)
-        self.name_edit.setPlaceholderText('请输入分组名称')
-        if moving_name is not None:
-            self.name_edit.setText(moving_name)
-            self.name_edit.setReadOnly(True)
-        form.addRow('分组名称:', self.name_edit)
-        layout.addLayout(form)
-
-        button_box = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel,
-            self,
-        )
-        button_box.accepted.connect(self.accept)
-        button_box.rejected.connect(self.reject)
-        layout.addWidget(button_box)
-        (self.name_edit if moving_name is None else self.parent_combo).setFocus()
-
-    def setTextValue(self, text):
-        self.name_edit.setText(text)
-
-    def textValue(self):
-        return self.name_edit.text()
-
-    def parentGroup(self):
-        return self.parent_combo.currentData() or ''
-
-
-class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
+class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
+                    GroupActionsMixin, TrayControllerMixin, SettingsControllerMixin):
     GROUP_ROLE = Qt.ItemDataRole.UserRole + 1       # 保存每个分组项对应的真实组名
     ENTRY_GROUP_ROLE = Qt.ItemDataRole.UserRole + 2  # 话术项所属分组（搜索/过滤时使用）
 
@@ -118,6 +59,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
         self.init_ui()
         self.load_data()
+        self.search_warmup = SearchWarmup(self)
+        self.search_warmup.rebuild()
         self._apply_appearance()
         self._restore_geometry()
         self._setup_hotkey()
@@ -183,7 +126,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(SEARCH_HINT)
         self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.textChanged.connect(self._on_search_text_changed)
         search_row.addWidget(self.search_edit, 1)
         self.favorite_filter_btn = QPushButton('★ 常用')
         self.favorite_filter_btn.setCheckable(True)
@@ -200,6 +142,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
         self.entry_list = EntryListWidget()
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
+        self._search_delay = SearchDelay(self.search_edit, self.entry_list, self._on_search_text_changed)
         self.entry_list.labelClicked.connect(self.search_edit.setText)
         self.entry_list.itemDoubleClicked.connect(self.edit_entry)
         self.entry_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -291,6 +234,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         self.hotkey_listener.start()
 
     def on_hotkey_triggered(self):
+        if QApplication.activeModalWidget():
+            return
         if not self.quick_popup:
             self.quick_popup = QuickSelectPopup(self)
         self.quick_popup.show_at_cursor()
@@ -308,8 +253,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         if enabled:
             updated['floating_search_enabled'] = True
         if self._save_document(self.data, self.group_order, updated):
-            self.settings = updated
-            self._apply_float_search()
+            self.apply_settings(self.settings, updated)
 
     def _apply_float_search(self):
         enabled = self._dock_is_enabled()
@@ -324,54 +268,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
             if self.floating_search:
                 self.floating_search.stop_dock()
 
-    def _setup_tray(self):
-        self.tray_icon = QSystemTrayIcon(self.windowIcon(), self)
-        self.tray_icon.setToolTip(APP_WINDOW_TITLE)
-        tray_menu = QMenu(self)
-        self.window_toggle_action = tray_menu.addAction('显示窗口')
-        self.window_toggle_action.triggered.connect(self._toggle_main_window)
-        tray_menu.aboutToShow.connect(self._update_tray_window_action)
-        self.dock_toggle_action = tray_menu.addAction('启用吸附')
-        self.dock_toggle_action.triggered.connect(self._toggle_dock)
-        about_action = QAction(f'关于{APP_NAME}', self)
-        about_action.triggered.connect(self.show_about)
-        tray_menu.addAction(about_action)
-        tray_menu.addSeparator()
-        quit_action = QAction('退出程序', self)
-        quit_action.triggered.connect(self.quit_app)
-        tray_menu.addAction(quit_action)
-        self.tray_icon.setContextMenu(tray_menu)
-        self.tray_icon.activated.connect(self.on_tray_activated)
-        self.tray_icon.show()
-
-    def show_about(self):
-        QMessageBox.about(self, f'关于{APP_NAME}', f'{APP_WINDOW_TITLE}\n\n作者 {APP_AUTHOR}')
-
-    def show_and_raise(self):
-        self.showNormal()
-        self.raise_()
-        self.activateWindow()
-
-    def _main_window_is_shown(self):
-        return self.isVisible() and not self.isMinimized()
-
-    def _update_tray_window_action(self):
-        self.window_toggle_action.setText('隐藏窗口' if self._main_window_is_shown() else '显示窗口')
-
-    def _toggle_main_window(self):
-        if self._main_window_is_shown():
-            self.close()
-        else:
-            self.show_and_raise()
-
-    def on_tray_activated(self, reason):
-        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
-            self.show_and_raise()
-
-    def quit_app(self):
-        QApplication.quit()
-
     def stop_background_tasks(self):
+        if getattr(self, '_paste_target_hwnd', None):
+            self._finish_paste()
+        self._flush_usage()
+        if hasattr(self, 'search_warmup'):
+            self.search_warmup.stop()
         if self.floating_search:
             self.floating_search.stop_dock()
         if self._backup_timer:
@@ -483,129 +385,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
 
     def _on_search_text_changed(self, text):
         self.refresh_entry_list(text.strip().lower())
-
-    def _group_name_dialog(self, old_name):
-        dialog = QInputDialog(self)
-        dialog.setWindowTitle('重命名分组')
-        dialog.setWindowIcon(toolbar_icon('rename'))
-        dialog.setLabelText('新名称:')
-        dialog.setTextValue(old_name)
-        accepted = dialog.exec() == QInputDialog.DialogCode.Accepted
-        name = dialog.textValue()
-        dialog.deleteLater()
-        return name, accepted
-
-    def _show_group_context_menu(self, pos):
-        item = self.group_list.itemAt(pos)
-        menu = QMenu(self)
-        add_top_action = menu.addAction('新建一级分组')
-        add_top_action.triggered.connect(lambda: self.add_group(default_parent=''))
-        if item:
-            self.group_list.setCurrentItem(item)
-            group = item.data(self.GROUP_ROLE)
-            add_sub_action = menu.addAction('新建子分组')
-            add_sub_action.triggered.connect(lambda: self.add_group(default_parent=group))
-            menu.addSeparator()
-            rename_action = menu.addAction('重命名分组')
-            rename_action.triggered.connect(self.rename_group)
-            menu.addAction('移动到其他分组…', self.reparent_group)
-            delete_action = menu.addAction('删除分组')
-            delete_action.triggered.connect(self.delete_group)
-        menu.exec(self.group_list.mapToGlobal(pos))
-
-    def add_group(self, checked=False, *, default_parent=''):
-        dialog = AddGroupDialog(
-            [group for group in self.group_order if group in self.data],
-            parent=self, default_parent=default_parent,
-        )
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        name = dialog.textValue().strip()
-        parent_name = dialog.parentGroup()
-        dialog.deleteLater()
-        if not accepted or not name:
-            return
-        if GROUP_SEP in name:
-            QMessageBox.warning(self, '提示', f'分组名称不能包含“{GROUP_SEP}”')
-            return
-        full_name = f'{parent_name}{GROUP_SEP}{name}' if parent_name else name
-        if full_name in self.data:
-            QMessageBox.warning(self, '提示', '该层级已有同名分组')
-            return
-        order = insert_subgroup_order(self.group_order, parent_name, full_name)
-        if self._commit_groups({**self.data, full_name: []}, order):
-            self.refresh_group_list(full_name)
-
-    def reparent_group(self):
-        group = self.get_current_group()
-        if not group:
-            return
-        parent, leaf = split_group_path(group)
-        candidates = [
-            path for path in self.group_order if path in self.data
-            and path != group and not path.startswith(f'{group}{GROUP_SEP}')
-        ]
-        dialog = AddGroupDialog(candidates, self, default_parent=parent or '', moving_name=leaf)
-        if parent and parent not in candidates:
-            dialog.parent_combo.addItem(parent, parent)
-            dialog.parent_combo.setCurrentIndex(dialog.parent_combo.count() - 1)
-        accepted = dialog.exec() == QDialog.DialogCode.Accepted
-        destination = dialog.parentGroup()
-        dialog.deleteLater()
-        if not accepted or destination == (parent or ''):
-            return
-        try:
-            data, order, new_name = reparent_group_tree(self.data, self.group_order, group, destination)
-        except ValueError as error:
-            QMessageBox.warning(self, '无法移动分组', str(error))
-            return
-        if self._commit_groups(data, order):
-            self.refresh_group_list(new_name)
-
-    def rename_group(self):
-        old_name = self.get_current_group()
-        if not old_name:
-            return
-        _, old_leaf = split_group_path(old_name)
-        name, ok = self._group_name_dialog(old_leaf)
-        if ok and name.strip():
-            try:
-                data, order, new_name = rename_group_tree(
-                    self.data, self.group_order, old_name, name.strip()
-                )
-            except ValueError as e:
-                QMessageBox.warning(self, '提示', str(e))
-                return
-            if self._commit_groups(data, order):
-                self.refresh_group_list(new_name)
-
-    def delete_group(self):
-        group = self.get_current_group()
-        if not group:
-            return
-        data, order, removed = delete_group_tree(self.data, self.group_order, group)
-        sub_count = len(removed) - 1
-        entry_count = sum(len(self.data[path]) for path in removed)
-        extra = f'及其下 {sub_count} 个子分组' if sub_count else ''
-        confirm = QMessageBox.question(
-            self, '确认删除',
-            f'将删除分组「{group}」{extra}，共 {entry_count} 条话术。\n'
-            '删除前会创建快照，可在「设置 → 数据与备份」中打开数据管理并恢复。',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if confirm == QMessageBox.StandardButton.Yes:
-            if not self._create_pre_action_snapshot():
-                QMessageBox.warning(self, '无法删除分组', '操作前快照创建失败，分组已保留。')
-                return
-            if self._commit_groups(data, order):
-                self.refresh_group_list()
-
-    def _move_group(self, offset):
-        group = self.get_current_group()
-        if group is None:
-            return
-        order = move_group_block(self.group_order, group, offset)
-        if order != self.group_order and self._commit_groups(self.data, order):
-            self.refresh_group_list(group)
 
     def add_entry(self):
         group = self.get_current_group()
@@ -851,9 +630,20 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         if isinstance(self.settings, dict):
             record_daily_send(self.settings)
         if not getattr(self, '_data_write_blocked', False):
-            self._save_document(self.data, self.group_order, self.settings)
+            if not hasattr(self, '_usage_timer'):
+                self._usage_timer = QTimer(self)
+                self._usage_timer.setSingleShot(True)
+                self._usage_timer.timeout.connect(self._flush_usage)
+            self._usage_dirty = True
+            if not self._usage_timer.isActive():
+                self._usage_timer.start(4000)
         if getattr(self, 'favorite_filter_btn', None) and self.favorite_filter_btn.isChecked():
             self.refresh_entry_list()
+
+    def _flush_usage(self):
+        if not getattr(self, '_usage_dirty', False):
+            return True
+        return self.save_data()
 
     def open_usage_stats_dialog(self, parent=None):
         def _clear():
@@ -872,8 +662,17 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
     def open_ai_reply_dialog(self, *, parent=None):
         target_hwnd = getattr(self.floating_search, 'last_tracked_hwnd', None)
         target_focus = getattr(self.floating_search, 'last_tracked_focus_hwnd', None)
+
+        def save_prompt(fields):
+            updated = {**self.settings, **fields}
+            if not self._save_document(self.data, self.group_order, updated):
+                return False
+            self.settings = updated
+            return True
+
         dialog = AIReplyDialog(
             self.settings,
+            on_save_prompt=save_prompt,
             on_paste_text=self._do_paste_text,
             target_hwnd=target_hwnd,
             target_focus_hwnd=target_focus,
@@ -929,71 +728,3 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin):
         entries, moved = updated
         if self._commit_groups({**self.data, group: entries}):
             self._refresh_after_entry_update({group: set(moved)})
-
-    def open_settings(self):
-        old_settings = dict(self.settings)
-        dialog = SettingsDialog(self.settings, self, parent_app=self)
-        if dialog.exec() == SettingsDialog.DialogCode.Accepted:
-            updated = {**self.settings, **dialog.get_settings()}
-            updated.pop('dock_hotkey', None)
-            if not self._save_document(self.data, self.group_order, updated):
-                return
-            self.settings = updated
-            hotkey_keys = ('trigger_type', 'trigger_key', 'double_key')
-            float_keys = ('dock_enabled', 'dock_position', 'dock_width',
-                          'floating_search_enabled', 'dock_filter_mode',
-                          'dock_target_processes')
-            if any(old_settings.get(k) != self.settings.get(k) for k in hotkey_keys):
-                self._setup_hotkey()
-            if any(old_settings.get(k) != self.settings.get(k) for k in float_keys):
-                self._apply_float_search()
-            if old_settings.get('startup_enabled') != self.settings.get('startup_enabled'):
-                self._apply_startup()
-            if any(old_settings.get(k) != self.settings.get(k)
-                    for k in ('backup_enabled', 'backup_time', 'backup_keep')):
-                self._apply_backup_schedule()
-            if any(old_settings.get(k) != self.settings.get(k)
-                    for k in ('theme', 'list_font_size')):
-                self._apply_appearance()
-
-    def _apply_appearance(self):
-        app = QApplication.instance()
-        if app is not None:
-            theme_name = self.settings.get('theme', 'light')
-            font_size = self.settings.get('list_font_size')
-            apply_theme(app, theme_name, font_size=font_size)
-        for btn, icon_name in (
-            (getattr(self, 'add_group_btn', None), 'group'),
-            (getattr(self, 'add_entry_btn', None), 'entry'),
-            (getattr(self, 'ai_btn', None), 'ai'),
-            (getattr(self, 'settings_btn', None), 'settings'),
-        ):
-            if btn is not None:
-                btn.setIcon(toolbar_icon(icon_name))
-        for view in (getattr(self, 'quick_popup', None), getattr(self, 'floating_search', None)):
-            if view is not None:
-                view.refresh_theme_icons()
-
-    def _apply_startup(self):
-        enabled = self.settings.get('startup_enabled', False)
-        app_name = 'QuickReply'
-        key_path = r'Software\Microsoft\Windows\CurrentVersion\Run'
-        try:
-            if enabled:
-                if getattr(sys, 'frozen', False):
-                    target = f'"{sys.executable}"'
-                else:
-                    script = os.path.abspath(sys.argv[0])
-                    target = f'"{sys.executable}" "{script}"'
-                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, target)
-                winreg.CloseKey(key)
-            else:
-                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE)
-                try:
-                    winreg.DeleteValue(key, app_name)
-                except FileNotFoundError:
-                    pass
-                winreg.CloseKey(key)
-        except Exception as e:
-            logger.error('开机启动设置失败: %s', e)

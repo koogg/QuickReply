@@ -3,27 +3,28 @@
 import hashlib
 import json
 import os
-import re
+from contextlib import ExitStack
 import shutil
 import stat
 import tempfile
 import zipfile
-from html import escape, unescape
+from html import escape
 from pathlib import Path
 
 from services.ai_credentials import strip_credentials
 from services.data_store import (
     DataValidationError,
-    merge_imported_groups,
     migrate_document,
     validate_document,
 )
+from services.import_service import merge_imported_groups
 from services.media_paths import MEDIA_SUBDIRECTORIES, resolve_media_path
+from services.media_references import MEDIA_REFERENCE_RE, media_value, is_media_reference
 
-MEDIA_REF_ATTR_RE = re.compile(
-    r'''(\b(?:src|href)\s*=\s*)(?:"([^"]*)"|'([^']*)')''',
-    re.IGNORECASE,
-)
+MAX_MEMBERS = 10000
+MAX_JSON = 128 * 1024**2
+MAX_FILE = 2 * 1024**3
+MAX_TOTAL = 8 * 1024**3
 
 
 def _file_sha256(path):
@@ -34,40 +35,44 @@ def _file_sha256(path):
     return h.hexdigest()
 
 
-def _bytes_sha256(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def _collect_referenced_rel_paths(data, media_base_dir):
-    rels = {}
+def collect_media(data, media_base_dir):
+    rels, missing = {}, set()
     abs_base = os.path.abspath(media_base_dir)
     for entries in (data or {}).values():
         for entry in entries:
             html = entry.get('html_content', '') if isinstance(entry, dict) else ''
-            for match in MEDIA_REF_ATTR_RE.finditer(html):
-                raw_val = unescape(match.group(2) if match.group(2) is not None else match.group(3))
+            for match in MEDIA_REFERENCE_RE.finditer(html):
+                raw_val = media_value(match)
                 resolved = resolve_media_path(abs_base, raw_val, must_exist=True)
                 if resolved:
                     rel = os.path.relpath(resolved, abs_base).replace('\\', '/')
                     rels[rel] = resolved
-    return rels
+                elif is_media_reference(raw_val):
+                    missing.add(raw_val)
+    return rels, sorted(missing)
 
 
-def export_backup_zip(zip_path, document, media_base_dir):
+def export_backup_zip(zip_path, document, media_base_dir, *, allow_missing=False):
     """把已校验文档和引用的媒体附件打包为完整 ZIP（原子写入）。"""
     validate_document(document)
     document = {**document, 'settings': strip_credentials(document['settings'])}
     target = os.path.abspath(zip_path)
     target_dir = os.path.dirname(target)
     os.makedirs(target_dir, exist_ok=True)
-    rels = _collect_referenced_rel_paths(document.get('data', {}), media_base_dir)
+    rels, missing = collect_media(document.get('data', {}), media_base_dir)
 
+    if missing and not allow_missing:
+        raise DataValidationError(f'缺少 {len(missing)} 个附件，已取消导出')
+    payload = (json.dumps(document, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    sizes = [os.path.getsize(path) for path in rels.values()]
+    if (len(sizes) + 1 > MAX_MEMBERS or len(payload) > MAX_JSON
+            or any(size > MAX_FILE for size in sizes) or len(payload) + sum(sizes) > MAX_TOTAL):
+        raise DataValidationError('数据超出 ZIP 导入限制，已停止导出')
     fd, temp_path = tempfile.mkstemp(dir=target_dir, prefix='.zip_export_', suffix='.tmp')
     os.close(fd)
     try:
         with zipfile.ZipFile(temp_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            payload = json.dumps(document, ensure_ascii=False, indent=2) + '\n'
-            zf.writestr('Date.json', payload.encode('utf-8'))
+            zf.writestr('Date.json', payload)
             for rel, abs_file in sorted(rels.items()):
                 zf.write(abs_file, f'media_files/{rel}')
         os.replace(temp_path, target)
@@ -93,10 +98,11 @@ def _validate_zip_media_member(info, media_base_dir):
     if not norm.startswith('media_files/'):
         return None
     rel = norm[len('media_files/'):]
-    if '..' in rel.split('/') or rel.startswith('/'):
+    if any(part in ('', '.', '..') or ':' in part or part.endswith((' ', '.'))
+           or (os.name == 'nt' and os.path.isreserved(part)) for part in rel.split('/')):
         raise DataValidationError(f'备份包包含非法媒体路径: {name}')
     resolved = resolve_media_path(media_base_dir, rel, must_exist=False)
-    if not resolved:
+    if not resolved or Path(resolved) != Path(media_base_dir).resolve() / rel:
         raise DataValidationError(f'备份包媒体路径越界或不在允许子目录: {name}')
     return rel
 
@@ -109,8 +115,19 @@ def inspect_backup_zip(zip_path, media_base_dir):
         raise DataValidationError('不是有效的 ZIP 备份文件') from e
 
     with zf_ctx as zf:
-        names = {info.filename.replace('\\', '/'): info for info in zf.infolist()}
-        if 'Date.json' not in names:
+        if len(zf.infolist()) > MAX_MEMBERS:
+            raise DataValidationError('备份包文件数量过多')
+        total, names = 0, set()
+        for info in zf.infolist():
+            key = info.filename.replace('\\', '/').casefold()
+            if key in names:
+                raise DataValidationError(f'备份包存在重复路径：{info.filename}')
+            names.add(key)
+            total += info.file_size
+            limit = MAX_JSON if key == 'date.json' else MAX_FILE
+            if info.file_size > limit or total > MAX_TOTAL:
+                raise DataValidationError('备份包解压大小超出限制')
+        if 'Date.json' not in zf.namelist():
             raise DataValidationError('ZIP 备份包中缺少 Date.json')
         try:
             raw_doc = json.loads(zf.read('Date.json').decode('utf-8'))
@@ -144,9 +161,18 @@ def _unique_media_destination(abs_base, rel):
 
 
 def import_backup_zip(zip_path, existing_data, existing_order, media_base_dir,
-                      conflict_strategy=None):
+                      conflict_strategy=None, *, rollback=None, expected=None):
     """从 ZIP 备份包安全导入话术与媒体附件。"""
+    with open(zip_path, 'rb') as source:
+        return _import_archive(source, existing_data, existing_order, media_base_dir,
+                               conflict_strategy, rollback, expected)
+
+
+def _import_archive(zip_path, existing_data, existing_order, media_base_dir,
+                    conflict_strategy, rollback, expected):
     document, media_entries = inspect_backup_zip(zip_path, media_base_dir)
+    if expected is not None and document != expected:
+        raise DataValidationError('备份内容已变化，请重新选择文件')
     imported_data = document.get('data', {})
     imported_order = document.get('group_order', [])
     conflicts = [name for name in imported_data if name in existing_data]
@@ -154,46 +180,61 @@ def import_backup_zip(zip_path, existing_data, existing_order, media_base_dir,
         return None, None, document.get('settings', {}), conflicts, 0
 
     abs_base = os.path.abspath(media_base_dir)
-    for sub in MEDIA_SUBDIRECTORIES:
-        os.makedirs(os.path.join(abs_base, sub), exist_ok=True)
-
+    if Path(abs_base).resolve() != Path(abs_base).parent.resolve() / Path(abs_base).name:
+        raise DataValidationError('媒体目录指向其他位置')
+    os.makedirs(abs_base, exist_ok=True)
     rel_remap = {}
-    copied = 0
-    with zipfile.ZipFile(zip_path, 'r') as zf:
-        for rel, zip_member in media_entries.items():
-            raw_bytes = zf.read(zip_member)
-            existing_abs = resolve_media_path(abs_base, rel, must_exist=True)
-            if existing_abs and _file_sha256(existing_abs) == _bytes_sha256(raw_bytes):
-                rel_remap[rel] = rel
-                continue
-            new_rel, dest_abs = _unique_media_destination(abs_base, rel)
-            os.makedirs(os.path.dirname(dest_abs), exist_ok=True)
-            with open(dest_abs, 'wb') as out:
-                out.write(raw_bytes)
-            rel_remap[rel] = new_rel
-            copied += 1
+    with ExitStack() as undo:
+        with tempfile.TemporaryDirectory(dir=abs_base) as stage, zipfile.ZipFile(zip_path) as zf:
+            required = sum(zf.getinfo(name).file_size for name in media_entries.values())
+            if required > shutil.disk_usage(stage).free:
+                raise DataValidationError('磁盘剩余空间不足')
+            staged = []
+            for rel, member in media_entries.items():
+                temp = Path(stage) / str(len(staged))
+                with zf.open(member) as src, temp.open('xb') as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+                existing = resolve_media_path(abs_base, rel, must_exist=True)
+                if existing and _file_sha256(existing) == _file_sha256(temp):
+                    temp.unlink()
+                    rel_remap[rel.casefold()] = rel
+                else:
+                    staged.append((rel, temp))
+            for rel, temp in staged:
+                new_rel, dest = _unique_media_destination(abs_base, rel)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                # 同卷硬链接或 Windows 重命名均禁止覆盖已有文件。
+                if os.name == 'nt':
+                    os.rename(temp, dest)
+                else:
+                    os.link(temp, dest)
+                undo.callback(Path(dest).unlink, missing_ok=True)
+                rel_remap[rel.casefold()] = new_rel
+            copied = len(staged)
 
-    if rel_remap:
-        for entries in imported_data.values():
-            for entry in entries:
-                html = entry.get('html_content', '')
-                if not html:
-                    continue
+        if rel_remap:
+            for entries in imported_data.values():
+                for entry in entries:
+                    html = entry.get('html_content', '')
+                    if not html:
+                        continue
 
-                def _rewrite(match):
-                    prefix = match.group(1)
-                    raw_val = unescape(match.group(2) if match.group(2) is not None else match.group(3))
-                    norm = raw_val.replace('\\', '/')
-                    if norm in rel_remap:
-                        return f'{prefix}"{escape(rel_remap[norm])}"'
-                    return match.group(0)
+                    def _rewrite(match):
+                        new_path = rel_remap.get(media_value(match).casefold())
+                        if new_path is None:
+                            return match.group(0)
+                        return match.group(0).split('=', 1)[0] + '="' + escape(new_path) + '"'
 
-                entry['html_content'] = MEDIA_REF_ATTR_RE.sub(_rewrite, html)
+                    entry['html_content'] = MEDIA_REFERENCE_RE.sub(_rewrite, html)
 
-    merged_data, merged_order, conflicts = merge_imported_groups(
-        existing_data, existing_order, imported_data, imported_order, conflict_strategy,
-    )
-    return merged_data, merged_order, document.get('settings', {}), conflicts, copied
+        merged_data, merged_order, conflicts = merge_imported_groups(
+            existing_data, existing_order, imported_data, imported_order, conflict_strategy,
+        )
+        if rollback is not None:
+            rollback.callback(undo.pop_all().close)
+        else:
+            undo.pop_all()
+        return merged_data, merged_order, document.get('settings', {}), conflicts, copied
 
 
 def list_backup_files(backup_dir):
