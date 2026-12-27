@@ -341,6 +341,10 @@ def test_color_themes_apply_to_open_windows_and_round_trip_settings(qapp, tmp_pa
             for control in (window.entry_list, window.quick_popup.entry_list, window.floating_search.result_list):
                 control.ensurePolished()
                 assert control.palette().color(QPalette.ColorRole.Highlight).name() == colors['SELECTED']
+            for edit in (window.search_edit, window.quick_popup.search_edit, window.floating_search.search_edit):
+                edit.ensurePolished()
+                placeholder = edit.palette().color(QPalette.ColorRole.PlaceholderText)
+                assert placeholder.name() == colors['MUTED'] and placeholder.alpha() == 255
             send = window.floating_search.direct_send_button
             send.ensurePolished()
             assert send.palette().buttonText().color().name() == colors.get('SEND_FG', colors['ACCENT'])
@@ -543,3 +547,30 @@ def test_settings_tabs_and_legacy_hotkey_reuse(qapp):
     next(button for button in buttons.buttons()
          if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole).click()
     assert dialog.result() == QDialog.DialogCode.Accepted
+
+
+def test_lazy_rows_context_selection_drag_and_cache_limit(qapp, monkeypatch):
+    from PyQt6.QtCore import Qt
+    from widgets import entry_delegate
+    window = LayoutOnlyWindow()
+    window.data = {'组': [{'html_content': f'测试{i}', 'tags': ['临时']} for i in range(3000)]}
+    window.group_order = ['组']
+    window.refresh_group_list()
+    window.show()
+    qapp.processEvents()
+    view = window.entry_list
+    assert view.count() == 3000 and len(view.model()._rows) < 100
+    assert window._select_entry('组', 2999)
+    assert view.currentItem().data(Qt.ItemDataRole.UserRole) == 2999
+    assert view.currentItem().toolTip() == '测试2999'
+    view.item(0).setSelected(True)
+    monkeypatch.setattr(window, '_entry_actions_menu', lambda _: None)
+    window._show_entry_context_menu(view.visualItemRect(view.currentItem()).center())
+    assert window._selected_entry_positions() == {'组': {0, 2999}}
+    mime = view.model().mimeData(view.selectedIndexes())
+    assert any(mime.hasFormat(fmt) for fmt in window.group_list.model().mimeTypes())
+    for row in range(300):
+        assert view.item(row).data(entry_delegate.EntryDelegate.PREVIEW) == f'测试{row}'
+    assert len(view.model()._rows) <= 256
+    window.hide()
+    window.deleteLater()

@@ -53,9 +53,11 @@ def test_entry_matches_pinyin_and_invalidates_cache(monkeypatch):
 
     assert search_service.entry_matches(entry, 'nhkh')
     assert search_service.entry_matches(entry, 'shouhou')
-    assert '_pinyin' in entry
-
-    search_service.invalidate_entry_pinyin_cache(entry)
+    assert '_pinyin' not in entry
+    entry['tags'].clear()
+    entry['html_content'] = '已修改'
+    assert not search_service.entry_matches(entry, 'nhkh')
+    assert not search_service.entry_matches(entry, 'shouhou')
     assert '_pinyin' not in entry
 
 
@@ -109,3 +111,22 @@ def test_search_excerpt_uses_body_only_for_missing_literal_terms():
     for terms in ([], [''], ['tui'], ['订单']):
         assert search_match_excerpt('订单', '订单', terms) == ''
     assert search_match_excerpt('', '', ['缺失']) == ''
+
+
+def test_mixed_order_numbers_and_non_chinese_keep_full_initials():
+    import pytest
+    pinyin = pytest.importorskip('pypinyin')
+    for text in ('重庆发货AB-001号，🙂', '绿茶abc@例子', 'ABC123', '编号 2026/12/27'):
+        old_initials = ''.join(pinyin.lazy_pinyin(text, style=pinyin.Style.FIRST_LETTER)).lower()
+        full = ''.join(pinyin.lazy_pinyin(text)).lower()
+        assert search_service.get_pinyin_variants(text) == (old_initials, full)
+
+
+def test_pinyin_reuses_shared_titles_and_skips_unneeded_body(monkeypatch):
+    calls = []
+    monkeypatch.setattr(search_service, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'get_pinyin_variants',
+                        lambda text: calls.append(text) or ('fh', 'fahuo'))
+    for i in range(10):
+        assert search_service.entry_matches({'title': '发货', 'html_content': str(i)}, 'fh')
+    assert calls == ['发货']

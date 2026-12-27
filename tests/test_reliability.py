@@ -227,15 +227,19 @@ def test_search_warmup_pauses_and_does_not_persist(qapp, monkeypatch):
     window.data = {'组': [{'html_content': '订单'} for _ in range(500)]}
     window._paste_target_hwnd = 123
     monkeypatch.setattr(search_input, 'PINYIN_AVAILABLE', True)
-    monkeypatch.setattr(search_input, 'get_entry_pinyin_cache', lambda item: item.update(_pinyin={}))
+    calls = []
+    monkeypatch.setattr(search_input, 'pinyin_fields', lambda *args: calls.append(QThread.currentThread()) or ())
     warmup = search_input.SearchWarmup(window)
     warmup.rebuild()
     warmup._step()
-    assert '_pinyin' not in window.data['组'][0]
+    assert not calls
     window._paste_target_hwnd = None
-    while warmup.isActive():
-        warmup._step()
-    assert '_pinyin' in window.data['组'][-1]
+    for _ in range(200):
+        QTest.qWait(5)
+        if not warmup.isActive() and warmup.worker is None:
+            break
+    assert len(calls) == 500 and all(thread is not qapp.thread() for thread in calls)
+    assert all('_pinyin' not in entry for entry in window.data['组'])
     assert '_pinyin' not in build_document(window.data, ['组'], {})['data']['组'][0]
     assert '_pinyin' not in migrate_document({'data': window.data})['data']['组'][0]
     window.deleteLater()
@@ -328,3 +332,167 @@ def test_restore_stops_when_snapshot_fails(qapp, tmp_path, monkeypatch):
     assert warnings == ['操作已停止']
     assert manager.data == {'保留': []} and original == (tmp_path / 'Date.json').read_bytes()
     manager.deleteLater()
+
+
+def test_close_combines_usage_and_geometry_and_retries_failure(qapp, monkeypatch, tmp_path):
+    from services import data_store
+    window = KefuHelperApp.__new__(KefuHelperApp)
+    QMainWindow.__init__(window)
+    window.data = {'组': [{'html_content': '测试'}]}
+    window.group_order, window.settings = ['组'], {}
+    window._last_geometry_str = ''
+    target = tmp_path / 'test.json'
+    monkeypatch.setattr(data_manager, 'DATA_FILE', str(target))
+    monkeypatch.setattr(data_manager.QMessageBox, 'warning', lambda *args: None)
+    validated = []
+    validate = data_store.validate_document
+    monkeypatch.setattr(data_store, 'validate_document', lambda doc: validated.append(doc) or validate(doc))
+    window.record_entry_usage('组', 0)
+    window.close()
+    assert len(validated) == 1
+    doc = json.loads(target.read_text(encoding='utf8'))
+    assert doc['data']['组'][0]['use_count'] == 1
+    assert doc['settings']['window_geometry'] == window._geometry_str()
+    assert not window._usage_dirty and not window._usage_timer.isActive()
+    window.close()
+    assert len(validated) == 1
+    window.record_entry_usage('组', 0)
+    window.resize(window.width() + 10, window.height())
+
+    def fail_replace(*_):
+        raise OSError('模拟替换失败')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(data_store.os, 'replace', fail_replace)
+        window.close()
+    assert window._usage_dirty
+    assert window.settings['window_geometry'] == doc['settings']['window_geometry']
+    assert json.loads(target.read_text(encoding='utf8')) == doc
+    window.close()
+    assert not window._usage_dirty
+    assert json.loads(target.read_text(encoding='utf8'))['data']['组'][0]['use_count'] == 2
+    window.deleteLater()
+
+
+def test_large_search_cancels_stale_batch_and_keeps_favorite_order(qapp, monkeypatch):
+    from widgets import search_input
+    from services import search_service
+    monkeypatch.setattr(search_input, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'get_pinyin_variants', lambda text: ('dd', 'dingdan'))
+    data = {'组': [{'html_content': '订单', 'use_count': 1} for _ in range(600)]}
+    data['组'][-1]['pinned'] = True
+    parent = QWidget()
+    task = search_input.SearchTask(parent)
+    received = []
+    assert task.search(data, ['组'], 'old', received.append)
+    task.timeout.emit()
+    assert task.worker
+    assert task.search(data, ['组'], 'dingdan', received.append, favorites_only=True, limit=3)
+    for _ in range(200):
+        QTest.qWait(5)
+        if received:
+            break
+    assert len(received) == 1 and [row[1] for row in received[0]] == [599, 0, 1]
+    assert not task.search(data, ['组'], '中文', received.append)
+    assert not task.search({'组': data['组'][:499]}, ['组'], 'dd', received.append)
+    parent.deleteLater()
+
+
+def test_background_search_keeps_latest_rows_and_blocks_early_send(qapp, monkeypatch):
+    from widgets.search_widget import FloatingSearchWidget
+    from services import search_service
+    from widgets import search_input
+    monkeypatch.setattr(search_input, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'PINYIN_AVAILABLE', True)
+    monkeypatch.setattr(search_service, 'get_pinyin_variants',
+                        lambda text: ('dd', 'dingdan') if text == '订单' else ('', ''))
+    window = KefuHelperApp.__new__(KefuHelperApp)
+    QMainWindow.__init__(window)
+    window.data = {'组': [{'html_content': '其它'} for _ in range(520)] + [{'html_content': '订单'}]}
+    window.group_order, window.settings = ['组'], {}
+    window.init_ui()
+    window.refresh_group_list()
+    popup = QuickSelectPopup(window)
+    dock = FloatingSearchWidget(window)
+    dock.set_orientation('右侧')
+    calls = []
+    monkeypatch.setattr(popup, '_send_position', lambda *args: calls.append(args))
+    monkeypatch.setattr(dock, '_send_position', lambda *args, **kwargs: calls.append(args))
+    window.search_edit.setText('dd')
+    window._refresh_after_entry_update({'组': {520}})
+    popup.search_edit.setText('dd')
+    dock.pending_search_text = 'dd'
+    dock._refresh_result_list()
+    popup._send_current()
+    dock.on_enter_pressed()
+    views = (window.entry_list, popup.entry_list, dock.result_list)
+    assert not calls and all(view.count() == 0 for view in views)
+    for _ in range(200):
+        QTest.qWait(5)
+        if not any(view.search_task.pending for view in views):
+            break
+    assert all(view.count() == 1 and view.currentItem().data(Qt.ItemDataRole.UserRole) == 520
+               for view in views)
+    assert window._selected_entry_positions() == {'组': {520}}
+    popup._send_current()
+    dock.on_enter_pressed()
+    assert calls == [('组', 520), ('组', 520)]
+    for widget in (popup, dock, window):
+        widget.deleteLater()
+
+
+def _sample_image(tmp_path, monkeypatch):
+    from PyQt6.QtGui import QImage
+    path = tmp_path / 'images' / 'sample.png'
+    path.parent.mkdir()
+    image = QImage(16, 16, QImage.Format.Format_RGB32)
+    image.fill(Qt.GlobalColor.blue)
+    assert image.save(str(path))
+    monkeypatch.setattr(paste_controller, 'MEDIA_BASE_DIR', str(tmp_path))
+    return path
+
+
+def test_queue_reuses_image_only_until_finished(queue, tmp_path, monkeypatch):
+    from services import paste_plan
+    _sample_image(tmp_path, monkeypatch)
+    decode = paste_plan.QImage
+    loads = []
+    monkeypatch.setattr(paste_plan, 'QImage', lambda path: loads.append(path) or decode(path))
+    c = queue.controller
+    html = '<img src="images/sample.png">'
+    c._do_paste_text(html + html, 1)
+    c._do_paste_text(html, 1)
+    while queue.timer:
+        queue.timer.pop(0)()
+    assert len(loads) == 1 and len(queue.calls) == 3
+    assert c._paste_media is None
+    c._do_paste_text(html, 1)
+    while queue.timer:
+        queue.timer.pop(0)()
+    assert len(loads) == 2 and not queue.failures
+
+
+@pytest.mark.parametrize('removed', [True, False])
+def test_changed_image_cancels_queued_send(queue, tmp_path, monkeypatch, removed):
+    path = _sample_image(tmp_path, monkeypatch)
+    c = queue.controller
+    c._do_paste_text('前文<img src="images/sample.png">后文', 1, auto_enter=True)
+    c._do_paste_text('下一条', 1)
+    if removed:
+        path.unlink()
+    else:
+        path.write_bytes(b'changed')
+    while queue.timer:
+        queue.timer.pop(0)()
+    assert queue.calls == ['前文'] and len(queue.failures) == 1
+    assert c._paste_media is None and not c._paste_queue.pending
+
+
+def test_oversized_image_is_checked_without_retaining_pixels(qapp, tmp_path, monkeypatch):
+    from services.paste_plan import PasteMedia
+    path = str(_sample_image(tmp_path, monkeypatch).resolve())
+    media = PasteMedia(tmp_path, budget=1)
+    media.prepare('image', path)
+    assert media.remaining == 1 and not media._images
+    assert media.load('image', path).pixelColor(0, 0) == Qt.GlobalColor.blue

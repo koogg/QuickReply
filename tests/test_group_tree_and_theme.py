@@ -237,3 +237,40 @@ def test_add_group_dialog_defaults_to_top_level_and_supports_selecting_parent(qa
     assert window.get_current_group() == '物流/发货时效'
     assert window.group_order == ['售前', '售后', '物流', '物流/发货时效', '物流/发货时效/节假日']
     window.deleteLater()
+
+
+def _contrast(first, second):
+    def luminance(hex_color):
+        rgb = (int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        linear = (v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in rgb)
+        return 0.05 + sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    a, b = luminance(first), luminance(second)
+    return max(a, b) / min(a, b)
+
+
+@pytest.mark.parametrize('name', THEMES)
+def test_theme_text_focus_and_send_contrast(name):
+    colors = THEMES[name]
+    for fg, backgrounds in (
+        ('INK', ['CANVAS', 'SURFACE', 'TINT', 'HOVER', 'SELECTED']),
+        ('MUTED', ['CANVAS', 'SURFACE', 'HOVER', 'SELECTED']),
+        ('ACCENT', ['TINT', 'SELECTED', 'SURFACE']),
+        ('DISABLED', ['CANVAS']),
+        ('SEND_FG', ['SEND_BG', 'SEND_HOVER']),
+        ('HIGHLIGHT_FG', ['HIGHLIGHT_BG']),
+    ):
+        for bg in backgrounds:
+            assert _contrast(colors[fg], colors[bg]) >= 4.5, (name, fg, bg)
+    assert _contrast(colors['FOCUS'], colors['CANVAS']) >= 3
+    assert colors['SEND_BG'] != colors['SEND_HOVER']
+    assert len({colors[k] for k in ('SURFACE', 'HOVER', 'SELECTED')}) == 3
+
+
+def test_all_badge_text_colors_remain_legible():
+    from config import ENTRY_COLORS
+    from widgets.theme import badge_text_color
+
+    for color, _ in ENTRY_COLORS:
+        if color:
+            assert _contrast(badge_text_color(color), color) >= 4.5

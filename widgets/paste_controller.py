@@ -1,10 +1,9 @@
 import os
-import re
 import ctypes as _ctypes
 import time
 
 from PyQt6.QtCore import QTimer, QMimeData, QUrl
-from PyQt6.QtGui import QClipboard, QImage, QTextDocumentFragment
+from PyQt6.QtGui import QClipboard
 from PyQt6.QtWidgets import QApplication
 
 from config import (
@@ -13,12 +12,10 @@ from config import (
 )
 from services.clipboard_service import clipboard_sequence, restore_clipboard, snapshot_clipboard
 from services.paste_queue import PasteQueue, PasteTask
-from services.media_paths import resolve_media_path
-from services.media_references import PASTE_MEDIA_RE, media_value, is_media_reference
+from services.paste_plan import PasteMedia, build_paste_operations
 from services.window_activation import (
     activate_window, send_ctrl_v, send_enter, target_focus_restored,
 )
-from services.search_service import normalize_legacy_reply_breaks
 from utils import logger
 
 
@@ -44,9 +41,10 @@ class PasteControllerMixin:
         try:
             if busy:
                 self._paste_queue.check_target(target_hwnd, target_focus_hwnd)
+            media = self._paste_media if busy else PasteMedia(MEDIA_BASE_DIR)
             operations = self._build_paste_operations(
-                html_content, auto_enter=auto_enter, normalize_legacy_breaks=normalize_legacy_breaks,
-                validate=True,
+                html_content, auto_enter=auto_enter,
+                normalize_legacy_breaks=normalize_legacy_breaks, media=media,
             )
         except (OSError, ValueError) as exc:
             if not busy:
@@ -62,6 +60,7 @@ class PasteControllerMixin:
             except ValueError as exc:
                 self._notify_paste_failure(str(exc))
             return
+        self._paste_media = media
         self._paste_queue = PasteQueue(task)
         self._saved_clipboard_snapshot = (
             snapshot_clipboard() if settings.get('restore_clipboard_after_paste') else None
@@ -79,56 +78,12 @@ class PasteControllerMixin:
         self._run_next_paste_operation(self._paste_sequence_id)
 
     @staticmethod
-    def _check_media(kind, path):
-        if kind == 'image':
-            image = QImage(path)
-            if not image.isNull():
-                return image
-        elif os.path.isfile(path):
-            try:
-                with open(path, 'rb') as stream:
-                    stream.read(1)
-                return
-            except OSError:
-                pass
-        raise ValueError(f'无法读取附件「{os.path.basename(path)}」，已停止粘贴。')
-
-    def _build_paste_operations(self, html_content, *, auto_enter=False, normalize_legacy_breaks=True, validate=False):
-        """按顺序粘贴富文本、图片和文件，仅在直发模式下追加一次回车。"""
-        html = html_content or ''
-        if normalize_legacy_breaks:
-            html = normalize_legacy_reply_breaks(html)
-        abs_base = os.path.abspath(MEDIA_BASE_DIR)
-        operations = []
-        cursor = 0
-        for match in PASTE_MEDIA_RE.finditer(html):
-            source = media_value(match)
-            kind = 'file' if match.group(0)[:2].lower() == '<a' else 'image'
-            full_path = resolve_media_path(abs_base, source)
-            if not full_path:
-                if validate and (is_media_reference(source) or source.startswith(('../', '/', 'file:'))
-                                 or os.path.isabs(source)):
-                    raise ValueError('附件路径无效，已停止粘贴。')
-                continue
-            if validate:
-                self._check_media(kind, full_path)
-            self._append_html_operation(operations, html[cursor:match.start()])
-            operations.append((kind, full_path))
-            cursor = match.end()
-        self._append_html_operation(operations, html[cursor:])
-        if auto_enter and operations:
-            operations.append(('enter',))
-        return operations
-
-    def _append_html_operation(self, operations, html_fragment):
-        if not html_fragment:
-            return
-        fragment = QTextDocumentFragment.fromHtml(html_fragment)
-        plain = fragment.toPlainText()
-        if not plain and not re.search(r'<img\b', html_fragment, re.IGNORECASE):
-            return
-        # 分割点可能位于完整 Qt HTML 文档中间，重新序列化为独立有效片段。
-        operations.append(('html', fragment.toHtml(), plain))
+    def _build_paste_operations(html_content, *, auto_enter=False, normalize_legacy_breaks=True, media=None):
+        return build_paste_operations(
+            html_content, MEDIA_BASE_DIR, auto_enter=auto_enter,
+            normalize_legacy_breaks=normalize_legacy_breaks,
+            media=media,
+        )
 
     def _run_next_paste_operation(self, sequence_id):
         if sequence_id != self._paste_sequence_id:
@@ -146,7 +101,7 @@ class PasteControllerMixin:
         mime = QMimeData()
         if operation[0] in ('file', 'image'):
             try:
-                image = self._check_media(*operation)
+                image = self._paste_media.load(*operation)
             except (OSError, ValueError) as exc:
                 self._abort_paste(str(exc))
                 return
@@ -197,6 +152,7 @@ class PasteControllerMixin:
             return
         self._paste_target_hwnd = None
         self._paste_target_focus_hwnd = None
+        self._paste_media = None
         self._paste_operations = iter(())
         snapshot, self._saved_clipboard_snapshot = self._saved_clipboard_snapshot, None
         if snapshot is not None and self._clipboard_written and clipboard_sequence() == self._clipboard_version:

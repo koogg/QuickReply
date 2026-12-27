@@ -106,26 +106,41 @@ def load_json_document(path):
         return migrate_document(json.load(file))
 
 
-def build_document(data, group_order, settings):
-    """构造可持久化文档，并剔除仅用于搜索的运行时缓存。"""
-    clean_data = {
-        group: [
-            {key: value for key, value in entry.items() if key != '_pinyin'}
-            if isinstance(entry, dict) else entry
-            for entry in entries
-        ]
-        for group, entries in data.items()
-    }
-    document = {
+def _copy_entry(entry):
+    if not isinstance(entry, dict):
+        return entry  # 由 validate_document 统一报告字段错误
+    result = entry.copy()
+    result.pop('_pinyin', None)
+    return result
+
+
+def prepare_document(data, group_order, settings):
+    """构造待校验的写入快照，兼容含旧版拼音缓存的话术。"""
+    return {
         'schema_version': CURRENT_SCHEMA_VERSION,
-        'data': clean_data,
+        'data': {group: [_copy_entry(entry) for entry in entries] for group, entries in data.items()},
         'group_order': (
             list(group_order) if isinstance(group_order, list) else group_order
         ),
         'settings': dict(settings) if isinstance(settings, dict) else settings,
     }
+
+
+def build_document(data, group_order, settings):
+    document = prepare_document(data, group_order, settings)
     validate_document(document)
     return document
+
+
+def _large_document(data):
+    # 按正文字符和记录数估算，避免长富文本和海量短话术产生大块临时字符串。
+    budget = 8 * 1024 * 1024
+    for entries in data.values():
+        for entry in entries:
+            budget -= 256 + len(entry.get('html_content', '')) + len(entry.get('title', ''))
+            if budget <= 0:
+                return True
+    return False
 
 
 def atomic_write_json(path, document):
@@ -140,7 +155,10 @@ def atomic_write_json(path, document):
     )
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as file:
-            json.dump(document, file, ensure_ascii=False, indent=2)
+            if _large_document(document['data']):
+                json.dump(document, file, ensure_ascii=False, indent=2)
+            else:
+                file.write(json.dumps(document, ensure_ascii=False, indent=2))
             file.write('\n')
             file.flush()
             os.fsync(file.fileno())

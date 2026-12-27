@@ -123,3 +123,33 @@ def test_trashing_one_backup_keeps_other_files_and_existing_deleted_copies(tmp_p
     assert other.read_bytes() == b'other'
     with pytest.raises(ValueError):
         trash_backup_file(root, '../outside.json')
+
+
+def test_export_plan_scans_once_and_preserves_target_when_file_changes(tmp_path, monkeypatch):
+    from services import archive_service as archive
+    media = tmp_path / 'media'
+    (media / 'files').mkdir(parents=True)
+    path = media / 'files' / 'doc.txt'
+    path.write_bytes(b'old')
+    target = tmp_path / 'backup.zip'
+    target.write_bytes(b'previous')
+    html = '<a href="files/doc.txt">文档</a>' * 30 + '<img src="images/missing.png">'
+    doc = build_document({'组': [{'html_content': html}]}, ['组'], {'ai_api_key': 'sample'})
+    resolve = archive.resolve_media_path
+    calls = []
+    monkeypatch.setattr(archive, 'resolve_media_path',
+                        lambda base, rel, **kw: calls.append(rel) or resolve(base, rel, **kw))
+    plan = archive.prepare_backup_zip(doc, media)
+    assert plan.missing == ('images/missing.png',)
+    assert json.loads(plan.payload)['settings'] == {}
+    with pytest.raises(DataValidationError, match='缺少'):
+        archive.write_backup_zip(target, plan)
+    path.write_bytes(b'replaced')
+    with pytest.raises(DataValidationError, match='变化'):
+        archive.write_backup_zip(target, plan, allow_missing=True)
+    assert calls == ['files/doc.txt', 'images/missing.png']
+    assert target.read_bytes() == b'previous' and not list(tmp_path.glob('.zip_export_*'))
+    plan = archive.prepare_backup_zip(doc, media)
+    assert archive.write_backup_zip(target, plan, allow_missing=True) == 1
+    with zipfile.ZipFile(target) as zf:
+        assert zf.read('media_files/files/doc.txt') == b'replaced'

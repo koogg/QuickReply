@@ -219,6 +219,7 @@ class AIReplyDialog(QDialog):
         self.fill_btn.setToolTip('填入聊天输入框，可继续编辑')
         self.fill_btn.clicked.connect(lambda: self._deliver_draft(auto_enter=False))
         self.send_btn = QPushButton('发送')
+        self.send_btn.setObjectName('directSendButton')
         self.send_btn.setToolTip('填入聊天输入框并按回车发送')
         self.send_btn.setAutoDefault(False)
         self.send_btn.clicked.connect(lambda: self._deliver_draft(auto_enter=True))

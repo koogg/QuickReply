@@ -6,7 +6,7 @@ import urllib.request
 
 from PyQt6.QtCore import QThread, pyqtSignal, pyqtSlot
 
-from services.ai_prompts import AI_PROMPT_TEMPLATES, DEFAULT_SYSTEM_PROMPT, resolve_system_prompt
+from services.ai_prompts import DEFAULT_SYSTEM_PROMPT
 
 
 def build_chat_messages(query, system_prompt=''):

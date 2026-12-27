@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from contextlib import ExitStack
+from dataclasses import dataclass
 import shutil
 import stat
 import tempfile
@@ -18,7 +19,7 @@ from services.data_store import (
     validate_document,
 )
 from services.import_service import merge_imported_groups
-from services.media_paths import MEDIA_SUBDIRECTORIES, resolve_media_path
+from services.media_paths import MEDIA_SUBDIRECTORIES, FileVersion, file_version, media_identity, resolve_media_path
 from services.media_references import MEDIA_REFERENCE_RE, media_value, is_media_reference
 
 MAX_MEMBERS = 10000
@@ -36,13 +37,16 @@ def _file_sha256(path):
 
 
 def collect_media(data, media_base_dir):
-    rels, missing = {}, set()
-    abs_base = os.path.abspath(media_base_dir)
+    rels, missing, seen = {}, set(), set()
+    abs_base = os.path.realpath(media_base_dir)
     for entries in (data or {}).values():
         for entry in entries:
             html = entry.get('html_content', '') if isinstance(entry, dict) else ''
             for match in MEDIA_REFERENCE_RE.finditer(html):
                 raw_val = media_value(match)
+                if raw_val in seen:
+                    continue
+                seen.add(raw_val)
                 resolved = resolve_media_path(abs_base, raw_val, must_exist=True)
                 if resolved:
                     rel = os.path.relpath(resolved, abs_base).replace('\\', '/')
@@ -52,29 +56,73 @@ def collect_media(data, media_base_dir):
     return rels, sorted(missing)
 
 
-def export_backup_zip(zip_path, document, media_base_dir, *, allow_missing=False):
-    """把已校验文档和引用的媒体附件打包为完整 ZIP（原子写入）。"""
+@dataclass(frozen=True)
+class BackupPlan:
+    base: str
+    payload: bytes
+    files: tuple[tuple[str, FileVersion], ...]
+    missing: tuple[str, ...]
+
+
+def prepare_backup_zip(document, media_base_dir):
+    """固定凭据清理后的正文与附件清单，用户确认后不再扫描 HTML。"""
     validate_document(document)
     document = {**document, 'settings': strip_credentials(document['settings'])}
+    base = os.path.realpath(media_base_dir)
+    rels, missing = collect_media(document['data'], base)
+    if len(rels) + 1 > MAX_MEMBERS:
+        raise DataValidationError('备份包文件数量过多')
+    payload = (json.dumps(document, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    total = len(payload)
+    if total > min(MAX_JSON, MAX_TOTAL):
+        raise DataValidationError('数据超出 ZIP 导入限制，已停止导出')
+    files = []
+    for rel, path in sorted(rels.items()):
+        version = media_identity(base, path)
+        size = version.size
+        total += size
+        if size > MAX_FILE or total > MAX_TOTAL:
+            raise DataValidationError('数据超出 ZIP 导入限制，已停止导出')
+        files.append((rel, version))
+    return BackupPlan(base, payload, tuple(files), tuple(missing))
+
+
+def _write_media(zf, base, rel, expected):
+    path = os.path.join(base, rel)
+    message = f'附件已变化，请重新导出：{rel}'
+    if media_identity(base, path) != expected:
+        raise DataValidationError(message)
+    with open(path, 'rb') as source:
+        if file_version(os.fstat(source.fileno())) != expected:
+            raise DataValidationError(message)
+        info = zipfile.ZipInfo.from_file(path, f'media_files/{rel}')
+        info.compress_type = zipfile.ZIP_DEFLATED
+        with zf.open(info, 'w') as output:
+            remaining = expected.size
+            while remaining:
+                chunk = source.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    raise DataValidationError(message)
+                output.write(chunk)
+                remaining -= len(chunk)
+        if file_version(os.fstat(source.fileno())) != expected:
+            raise DataValidationError(message)
+
+
+def write_backup_zip(zip_path, plan, *, allow_missing=False):
+    """只写入预检过的附件。源文件变化时丢弃临时包，保留原目标。"""
+    if plan.missing and not allow_missing:
+        raise DataValidationError(f'缺少 {len(plan.missing)} 个附件，已取消导出')
     target = os.path.abspath(zip_path)
     target_dir = os.path.dirname(target)
     os.makedirs(target_dir, exist_ok=True)
-    rels, missing = collect_media(document.get('data', {}), media_base_dir)
-
-    if missing and not allow_missing:
-        raise DataValidationError(f'缺少 {len(missing)} 个附件，已取消导出')
-    payload = (json.dumps(document, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-    sizes = [os.path.getsize(path) for path in rels.values()]
-    if (len(sizes) + 1 > MAX_MEMBERS or len(payload) > MAX_JSON
-            or any(size > MAX_FILE for size in sizes) or len(payload) + sum(sizes) > MAX_TOTAL):
-        raise DataValidationError('数据超出 ZIP 导入限制，已停止导出')
     fd, temp_path = tempfile.mkstemp(dir=target_dir, prefix='.zip_export_', suffix='.tmp')
     os.close(fd)
     try:
         with zipfile.ZipFile(temp_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr('Date.json', payload)
-            for rel, abs_file in sorted(rels.items()):
-                zf.write(abs_file, f'media_files/{rel}')
+            zf.writestr('Date.json', plan.payload)
+            for rel, expected in plan.files:
+                _write_media(zf, plan.base, rel, expected)
         os.replace(temp_path, target)
     except Exception:
         try:
@@ -82,7 +130,12 @@ def export_backup_zip(zip_path, document, media_base_dir, *, allow_missing=False
         except OSError:
             pass
         raise
-    return len(rels)
+    return len(plan.files)
+
+
+def export_backup_zip(zip_path, document, media_base_dir, *, allow_missing=False):
+    plan = prepare_backup_zip(document, media_base_dir)
+    return write_backup_zip(zip_path, plan, allow_missing=allow_missing)
 
 
 def _validate_zip_media_member(info, media_base_dir):
@@ -161,15 +214,15 @@ def _unique_media_destination(abs_base, rel):
 
 
 def import_backup_zip(zip_path, existing_data, existing_order, media_base_dir,
-                      conflict_strategy=None, *, rollback=None, expected=None):
+                      conflict_strategy=None, *, rollback=None, expected=None, detached=False):
     """从 ZIP 备份包安全导入话术与媒体附件。"""
     with open(zip_path, 'rb') as source:
         return _import_archive(source, existing_data, existing_order, media_base_dir,
-                               conflict_strategy, rollback, expected)
+                               conflict_strategy, rollback, expected, detached)
 
 
 def _import_archive(zip_path, existing_data, existing_order, media_base_dir,
-                    conflict_strategy, rollback, expected):
+                    conflict_strategy, rollback, expected, detached):
     document, media_entries = inspect_backup_zip(zip_path, media_base_dir)
     if expected is not None and document != expected:
         raise DataValidationError('备份内容已变化，请重新选择文件')
@@ -229,6 +282,7 @@ def _import_archive(zip_path, existing_data, existing_order, media_base_dir,
 
         merged_data, merged_order, conflicts = merge_imported_groups(
             existing_data, existing_order, imported_data, imported_order, conflict_strategy,
+            detached=detached,
         )
         if rollback is not None:
             rollback.callback(undo.pop_all().close)

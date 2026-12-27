@@ -1,28 +1,26 @@
 import uuid
 
-from PyQt6.QtCore import QTimer, QItemSelectionModel, QSignalBlocker, QSize, Qt
+from PyQt6.QtCore import QTimer, QSize, Qt
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QListWidgetItem, QPushButton,
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QListWidget, QPushButton,
     QLabel, QInputDialog, QMessageBox, QSplitter, QMenu, QLineEdit, QApplication,
     QAbstractItemView, QDialog,
 )
 from PyQt6.QtGui import QIcon
 
-from config import APP_WINDOW_TITLE, LIST_PREVIEW_LENGTH, SETTINGS_DOCK_POSITION_DEFAULT
+from config import APP_WINDOW_TITLE, SETTINGS_DOCK_POSITION_DEFAULT
 from utils import logger
-from services.search_service import (
-    invalidate_entry_pinyin_cache, iter_matching_entries, split_search_terms,
-)
 from listeners.hotkey_listener import HotKeyListenerThread
 from services.entry_management import (
     edit_selected_metadata, move_selected_rows, ordered_shortcuts, set_shortcut_order,
     transfer_entries,
 )
-from services.group_tree import format_group_display, group_sibling_positions
+from services.group_tree import group_sibling_positions
 from services.stats_service import clear_usage_stats, record_daily_send, record_entry_usage
 from widgets.search_input import SearchDelay, SearchWarmup
 from widgets.app_ui import toolbar_icon
-from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
+from widgets.entry_delegate import EntryDelegate, EntryListWidget
+from widgets.entry_results import EntryResultsMixin
 from widgets.entry_actions import BatchEntryDialog, ShortcutOrderDialog
 from widgets.stats_ai_dialogs import AIReplyDialog, UsageStatsDialog
 from widgets.theme import SEARCH_HINT
@@ -37,7 +35,7 @@ from widgets.tray_controller import TrayControllerMixin
 from widgets.settings_controller import SettingsControllerMixin
 
 
-class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
+class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin, EntryResultsMixin,
                     GroupActionsMixin, TrayControllerMixin, SettingsControllerMixin):
     GROUP_ROLE = Qt.ItemDataRole.UserRole + 1       # 保存每个分组项对应的真实组名
     ENTRY_GROUP_ROLE = Qt.ItemDataRole.UserRole + 2  # 话术项所属分组（搜索/过滤时使用）
@@ -144,7 +142,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list))
         self._search_delay = SearchDelay(self.search_edit, self.entry_list, self._on_search_text_changed)
         self.entry_list.labelClicked.connect(self.search_edit.setText)
-        self.entry_list.itemDoubleClicked.connect(self.edit_entry)
+        self.entry_list.doubleClicked.connect(self.edit_entry)
         self.entry_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.entry_list.setDragEnabled(True)
         self.entry_list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
@@ -181,8 +179,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         main_layout.addWidget(content)
         self.search_edit.setFocus()
 
-        self.entry_list.itemSelectionChanged.connect(self._update_actions)
-        self.entry_list.currentItemChanged.connect(self._update_actions)
+        self.entry_list.selectionModel().selectionChanged.connect(self._update_actions)
         self._update_actions()
 
     @staticmethod
@@ -207,9 +204,8 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
                                                           self.get_current_group())
         self.group_up_btn.setEnabled(sibling_index > 0)
         self.group_down_btn.setEnabled(0 <= sibling_index < len(siblings) - 1)
-        selected = self.entry_list.selectedItems()
-        self.del_entry_btn.setEnabled(bool(selected))
         positions = self._selected_entry_positions()
+        self.del_entry_btn.setEnabled(bool(positions))
         same_group = len(positions) == 1
         group, indices = next(iter(positions.items()), (None, set()))
         self.move_up_btn.setEnabled(same_group and min(indices) > 0)
@@ -237,7 +233,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         if QApplication.activeModalWidget():
             return
         if not self.quick_popup:
-            self.quick_popup = QuickSelectPopup(self)
+            self.quick_popup = QuickSelectPopup(self, defer_load=True)
         self.quick_popup.show_at_cursor()
 
     def _toggle_dock(self):
@@ -274,6 +270,10 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         self._flush_usage()
         if hasattr(self, 'search_warmup'):
             self.search_warmup.stop()
+        if hasattr(self, 'entry_list'):
+            self.entry_list.search_task.stop()
+        if getattr(self, 'quick_popup', None):
+            self.quick_popup.entry_list.search_task.stop()
         if self.floating_search:
             self.floating_search.stop_dock()
         if self._backup_timer:
@@ -281,7 +281,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         self.hotkey_listener = self._stop_listener(self.hotkey_listener)
 
     def closeEvent(self, event):
-        self.save_data()
         self._save_geometry()
         self.hide()
         event.ignore()
@@ -294,6 +293,7 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         geo_str = self._geometry_str()
         if geo_str == self.settings.get('window_geometry') or geo_str == self._last_geometry_str:
             self._last_geometry_str = geo_str
+            self._flush_usage()
             return
         updated = {**self.settings, 'window_geometry': geo_str}
         if self._save_document(self.data, self.group_order, updated):
@@ -321,149 +321,12 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
         self.data, self.group_order = data, order
         return True
 
-    def refresh_group_list(self, selected_group=None):
-        selected_group = selected_group or self.get_current_group()
-        self.group_list.blockSignals(True)
-        self.group_list.clear()
-        selected_row = 0
-        for group in self.group_order:
-            if group in self.data:
-                if group == selected_group:
-                    selected_row = self.group_list.count()
-                item = QListWidgetItem(format_group_display(group, len(self.data[group])))
-                item.setData(self.GROUP_ROLE, group)
-                item.setToolTip(group)
-                self.group_list.addItem(item)
-        self.group_list.setCurrentRow(selected_row)
-        self.group_list.blockSignals(False)
-        if getattr(self, 'floating_search', None):
-            self.floating_search.refresh_groups()
-        if getattr(self, 'quick_popup', None):
-            self.quick_popup.refresh_shortcuts()
-        self.on_group_selected()
-
-    def get_current_group(self):
-        item = self.group_list.currentItem()
-        if item:
-            return item.data(self.GROUP_ROLE)
-        return None
-
-    def on_group_selected(self):
-        self.refresh_entry_list(self.search_edit.text().strip().lower())
-
-    def refresh_entry_list(self, filter_text=None):
-        if filter_text is None:
-            filter_text = self.search_edit.text().strip().lower()
-        favorites_only = bool(getattr(self, 'favorite_filter_btn', None) and self.favorite_filter_btn.isChecked())
-        self.entry_list.blockSignals(True)
-        self.entry_list.clear()
-        current_group = self.get_current_group()
-        groups = self.group_order if (filter_text or favorites_only) else [current_group]
-        show_group = bool(filter_text or favorites_only)
-        terms = split_search_terms(filter_text)
-        for match in iter_matching_entries(self.data, groups, filter_text, favorites_only=favorites_only):
-            self.entry_list.addItem(make_entry_list_item(
-                match, terms, LIST_PREVIEW_LENGTH,
-                group_role=self.ENTRY_GROUP_ROLE, show_group=show_group, show_usage=True,
-            ))
-        self.entry_list.blockSignals(False)
-        count = self.entry_list.count()
-        scope = '常用话术' if favorites_only else ('全部分组' if filter_text else current_group)
-        summary = f'找到 {count} 条' if filter_text else f'{count} 条'
-        self.scope_label.setText(f'{scope} · {summary}' if scope else '')
-        self.scope_label.setToolTip(self.scope_label.text())
-        self.scope_label.setVisible(bool(scope))
-        empty = count == 0
-        self.empty_label.setText(
-            '暂无置顶或常用话术' if favorites_only and not filter_text else
-            '没有找到匹配的话术' if filter_text else
-            '点击下方编辑图标，添加第一条话术' if current_group else '先新建一个分组，再添加话术'
-        )
-        self.empty_label.setVisible(empty)
-        self.entry_list.setVisible(not empty)
-        self._update_actions()
-
-    def _on_search_text_changed(self, text):
-        self.refresh_entry_list(text.strip().lower())
-
     def add_entry(self):
         group = self.get_current_group()
         if not group:
             QMessageBox.warning(self, '提示', '请先选择分组')
             return
         self._edit_group_entry(group, None)
-
-    def _select_entry(self, group, index):
-        for row in range(self.entry_list.count()):
-            item = self.entry_list.item(row)
-            if item.data(self.ENTRY_GROUP_ROLE) == group and item.data(Qt.ItemDataRole.UserRole) == index:
-                self.entry_list.setCurrentRow(row)
-                self.entry_list.scrollToItem(item)
-                return True
-        return False
-
-    def _clear_entry_filters(self):
-        with QSignalBlocker(self.search_edit), QSignalBlocker(self.favorite_filter_btn):
-            self.search_edit.clear()
-            self.favorite_filter_btn.setChecked(False)
-
-    def _locate_selected_entry(self):
-        positions = self._selected_entry_positions()
-        if sum(map(len, positions.values())) != 1:
-            return
-        group, indices = next(iter(positions.items()))
-        for row in range(self.group_list.count()):
-            group_item = self.group_list.item(row)
-            if group_item.data(self.GROUP_ROLE) == group:
-                self._clear_entry_filters()
-                with QSignalBlocker(self.group_list):
-                    self.group_list.setCurrentItem(group_item)
-                self.group_list.scrollToItem(group_item)
-                self.refresh_entry_list()
-                self._select_entry(group, next(iter(indices)))
-                self.entry_list.setFocus()
-                return
-
-    def _get_entry_group(self, item):
-        if not item:
-            return None
-        group = item.data(self.ENTRY_GROUP_ROLE)
-        if not group:
-            group = self.get_current_group()
-        return group
-
-    def _selected_entry_positions(self):
-        positions = {}
-        for item in self.entry_list.selectedItems():
-            group = self._get_entry_group(item)
-            index = item.data(Qt.ItemDataRole.UserRole)
-            if isinstance(index, int) and 0 <= index < len(getattr(self, 'data', {}).get(group, ())):
-                positions.setdefault(group, set()).add(index)
-        return positions
-
-    def _refresh_after_entry_update(self, positions, *, selected_group=None):
-        self.refresh_group_list(selected_group)
-        with QSignalBlocker(self.entry_list):
-            first = None
-            for row in range(self.entry_list.count()):
-                item = self.entry_list.item(row)
-                if item.data(Qt.ItemDataRole.UserRole) in positions.get(self._get_entry_group(item), ()):
-                    item.setSelected(True)
-                    if first is None:
-                        first = item
-            if first is not None:
-                self.entry_list.setCurrentItem(first, QItemSelectionModel.SelectionFlag.NoUpdate)
-                self.entry_list.scrollToItem(first)
-        self._update_actions()
-
-    def _show_entry_context_menu(self, pos):
-        item = self.entry_list.itemAt(pos)
-        if item is not None:
-            if item.isSelected():
-                self.entry_list.setCurrentItem(item, QItemSelectionModel.SelectionFlag.NoUpdate)
-            else:
-                self.entry_list.setCurrentItem(item)
-        self._entry_actions_menu(self.entry_list.mapToGlobal(pos))
 
     def _entry_actions_menu(self, pos):
         positions = self._selected_entry_positions()
@@ -609,7 +472,6 @@ class KefuHelperApp(QMainWindow, DataManagerMixin, PasteControllerMixin,
                 'color': dialog.get_color() if hasattr(dialog, 'get_color') else original.get('color', ''),
                 'pinned': dialog.is_pinned() if hasattr(dialog, 'is_pinned') else original.get('pinned', False),
             }
-            invalidate_entry_pinyin_cache(entry)
             entries = self.data[group].copy()
             target = len(entries) if index is None else index
             if index is None:

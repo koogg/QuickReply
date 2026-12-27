@@ -228,3 +228,42 @@ def test_shortcut_buttons_share_paste_flow_in_quick_select_and_right_dock(qapp):
     dock.stop_dock()
     popup.deleteLater()
     dock.deleteLater()
+
+
+def test_popup_loads_once_per_open_and_reuses_shortcut_button(qapp, monkeypatch):
+    parent = FakeParent()
+    parent.data = {'默认组': [{'title': '一', 'shortcut_order': 0}, {'title': '二'}]}
+    popup = QuickSelectPopup(parent, defer_load=True)
+    resets = []
+    popup.entry_list.model().modelReset.connect(lambda: resets.append(1))
+    popup.show_at_cursor()
+    assert len(resets) == 1
+    first = popup.shortcut_bar.row.itemAt(0).widget()
+    popup.search_edit.setText('一')
+    popup.hide()
+    parent.data['默认组'] = [{'title': '一'}, {'title': '二', 'shortcut_order': 0}]
+    resets.clear()
+    popup.show_at_cursor()
+    assert len(resets) == 1 and popup.entry_list.count() == 2
+    assert popup.shortcut_bar.row.itemAt(0).widget() is first
+    sent = []
+    monkeypatch.setattr(popup.shortcut_bar, '_send_entry', lambda *args: sent.append(args))
+    first.click()
+    assert sent == [('默认组', 1)] and first.text() == '二'
+    popup.hide()
+    popup.deleteLater()
+
+
+def test_narrow_popup_keeps_numbered_entries_inside_viewport(qapp):
+    parent = FakeParent()
+    parent.data = {'默认组': [{'html_content': '较长的话术内容' * 80} for _ in range(50)]}
+    popup = QuickSelectPopup(parent)
+    popup.resize(popup.minimumSize())
+    popup.show()
+    qapp.processEvents()
+    view = popup.entry_list
+    assert view.verticalScrollBar().maximum() > 0
+    assert view.horizontalScrollBar().maximum() == 0
+    assert view.visualRect(view.currentIndex()).width() == view.viewport().width()
+    popup.hide()
+    popup.deleteLater()

@@ -5,7 +5,7 @@ from functools import lru_cache
 from PyQt6.QtGui import QTextDocumentFragment
 
 try:
-    from pypinyin import lazy_pinyin, Style
+    from pypinyin import lazy_pinyin
     PINYIN_AVAILABLE = True
 except ImportError:
     PINYIN_AVAILABLE = False
@@ -51,11 +51,12 @@ def get_pinyin_variants(text):
     if not PINYIN_AVAILABLE or not text:
         return '', ''
     try:
-        first_letters = lazy_pinyin(text, style=Style.FIRST_LETTER)
-        shoupin = ''.join(first_letters).lower()
-        full_pinyin = lazy_pinyin(text)
-        quanpin = ''.join(full_pinyin).lower()
-        return shoupin, quanpin
+        if text.isascii():
+            lower = text.lower()
+            return lower, lower
+        # 非汉字逐字符保留，取首字母时不会截断英文、订单号和标点。
+        syllables = lazy_pinyin(text, errors=list)
+        return ''.join(part[:1] for part in syllables).lower(), ''.join(syllables).lower()
     except Exception:
         return '', ''
 
@@ -75,33 +76,16 @@ def get_entry_preview(entry, max_len=None, *, plain=None):
     return plain if max_len is None else truncate_preview(plain, max_len)
 
 
-def get_entry_pinyin_cache(entry, *, plain=None):
-    """缓存话术 entry 的标题 / 全文 / 标签拼音，避免每次搜索都重算。
-    缓存写入到 entry['_pinyin']，须由 save_data 在落盘前剔除。"""
-    cache = entry.get('_pinyin')
-    if cache is not None and 'title' in cache:
-        return cache
-    cache = {'sp': '', 'qp': '', 'title': ('', ''), 'tags': []}
-    if PINYIN_AVAILABLE:
-        if plain is None:
-            plain = extract_preview(entry.get('html_content', ''))
-        sp, qp = get_pinyin_variants(plain)
-        cache['sp'] = sp
-        cache['qp'] = qp
-        title = entry.get('title', '')
-        if isinstance(title, str) and title.strip():
-            cache['title'] = get_pinyin_variants(title.strip())
-        for tag in entry.get('tags', []):
-            ts, tq = get_pinyin_variants(tag)
-            cache['tags'].append((ts, tq))
-    entry['_pinyin'] = cache
-    return cache
+@lru_cache(maxsize=32768)
+def _cached_variants(convert, text):
+    return convert(text)
 
 
-def invalidate_entry_pinyin_cache(entry):
-    """在 entry 内容 / 标题 / 标签发生变更后调用，使拼音缓存失效。"""
-    if isinstance(entry, dict):
-        entry.pop('_pinyin', None)
+def pinyin_fields(plain, title, tags):
+    """以内容为键，跨话术共享拼音。长文本仅用于本轮匹配。"""
+    for text in (title.strip(), *tags, plain):
+        if text:
+            yield _cached_variants(get_pinyin_variants, text) if len(text) <= 2048 else get_pinyin_variants(text)
 
 
 def split_search_terms(term):
@@ -113,22 +97,6 @@ def split_search_terms(term):
         if part and part not in seen:
             seen.append(part)
     return seen
-
-
-def _token_matches_entry(token, lower, title_lower, tag_str, cache):
-    if token in lower or token in title_lower or token in tag_str:
-        return True
-    if cache is None:
-        return False
-    if token in cache['sp'] or token in cache['qp']:
-        return True
-    ts_title, tq_title = cache.get('title', ('', ''))
-    if token in ts_title or token in tq_title:
-        return True
-    for ts, tq in cache['tags']:
-        if token in ts or token in tq:
-            return True
-    return False
 
 
 def entry_matches(entry, term, *, plain=None):
@@ -146,23 +114,29 @@ def _matches_tokens(entry, tokens, plain):
         return True
     if plain is None:
         plain = extract_preview(entry.get('html_content', ''))
-    title = entry.get('title', '') or ''
+    return matches_fields(plain, entry.get('title', ''), tuple(entry.get('tags', ())), tokens)
+
+
+def matches_fields(plain, title, tags, tokens):
     fields = _search_fields if len(plain) <= 2048 else _search_fields.__wrapped__
-    lower, title_lower, tag_str = fields(plain, title, tuple(entry.get('tags', ())))
-    cache = None
+    lower, title_lower, tag_str = fields(plain, title, tags)
+    missing = []
     for token in tokens:
-        if _token_matches_entry(token, lower, title_lower, tag_str, None):
+        if token in lower or token in title_lower or token in tag_str:
             continue
         if not PINYIN_AVAILABLE or not token.isascii():
             return False
-        if cache is None:
-            cache = get_entry_pinyin_cache(entry, plain=plain)
-        if not _token_matches_entry(token, lower, title_lower, tag_str, cache):
-            return False
-    return True
+        missing.append(token)
+    if not missing:
+        return True
+    for initials, full in pinyin_fields(plain, title, tags):
+        missing = [t for t in missing if t not in initials and t not in full]
+        if not missing:
+            return True
+    return False
 
 
-def iter_matching_entries(data, groups, query, *, favorites_only=False):
+def iter_matching_entries(data, groups, query, *, favorites_only=False, defer_preview=False):
     """按分组顺序筛选，常用话术按置顶、次数、最近使用排序。"""
     tokens = split_search_terms(query)
 
@@ -171,7 +145,7 @@ def iter_matching_entries(data, groups, query, *, favorites_only=False):
             for index, entry in enumerate(data.get(group, ())):
                 if favorites_only and not (entry.get('pinned') or entry.get('use_count', 0) > 0):
                     continue
-                plain = extract_preview(entry.get('html_content', ''))
+                plain = None if defer_preview and not tokens else extract_preview(entry.get('html_content', ''))
                 if _matches_tokens(entry, tokens, plain):
                     yield group, index, entry, plain
 

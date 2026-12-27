@@ -76,8 +76,8 @@ def test_tray_menu_toggles_main_window_and_restores_minimized(qapp, monkeypatch)
     monkeypatch.setattr(QSystemTrayIcon, 'show', lambda self: None)
     window = DockTestWindow()
     saved = []
-    monkeypatch.setattr(window, 'save_data', lambda: saved.append('data'))
-    monkeypatch.setattr(window, '_save_geometry', lambda: saved.append('geometry'))
+    window._last_geometry_str = ''
+    monkeypatch.setattr(window, '_save_document', lambda data, order, settings: saved.append(settings.copy()) or True)
     menu = window.tray_icon.contextMenu()
     action = menu.actions()[0]
 
@@ -89,7 +89,7 @@ def test_tray_menu_toggles_main_window_and_restores_minimized(qapp, monkeypatch)
     action.trigger()
     menu.aboutToShow.emit()
     assert not window.isVisible() and action.text() == '显示窗口'
-    assert saved == ['data', 'geometry']
+    assert saved == [dict(window_geometry=window._geometry_str())]
 
     window.showMinimized()
     menu.aboutToShow.emit()

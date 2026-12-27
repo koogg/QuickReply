@@ -1,20 +1,20 @@
 import ctypes
 
-from PyQt6.QtCore import Qt, QTimer, QEvent
+from PyQt6.QtCore import Qt, QTimer, QEvent, QSignalBlocker
 from PyQt6.QtGui import QCursor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QListWidget,
-    QListWidgetItem, QLineEdit, QLabel, QPushButton, QApplication, QSizePolicy
+    QLineEdit, QLabel, QPushButton, QApplication, QSizePolicy
 )
 
 from widgets.app_ui import toolbar_icon
 from config import MENU_PREVIEW_LENGTH
-from services.group_tree import format_group_display
+from widgets.entry_results import populate_groups, query_entries
 from widgets.entry_actions import ShortcutBar
-from widgets.entry_delegate import EntryDelegate, EntryListWidget, make_entry_list_item
+from widgets.entry_delegate import EntryDelegate, EntryListWidget
 from widgets.theme import SEARCH_HINT
 from widgets.search_input import SearchDelay
-from services.search_service import iter_matching_entries, split_search_terms
+from services.search_service import split_search_terms
 from services.window_activation import get_focused_window
 
 
@@ -45,7 +45,7 @@ class _ScopeLabel(QLabel):
 class QuickSelectPopup(QWidget):
     ENTRY_GROUP_ROLE = Qt.ItemDataRole.UserRole + 1
 
-    def __init__(self, parent_app=None):
+    def __init__(self, parent_app=None, *, defer_load=False):
         super().__init__(None, Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool)
         self.setWindowIcon(toolbar_icon('quick'))
         self.parent_app = parent_app
@@ -56,7 +56,8 @@ class QuickSelectPopup(QWidget):
         self.setMaximumSize(500, 450)
 
         self._init_ui()
-        self._load_data()
+        if not defer_load:
+            self.refresh_data()
 
     def refresh_theme_icons(self):
         icon = toolbar_icon('quick')
@@ -116,7 +117,7 @@ class QuickSelectPopup(QWidget):
         self.entry_list.setItemDelegate(EntryDelegate(self.entry_list, numbered=True))
         self._search_delay = SearchDelay(self.search_edit, self.entry_list, self._on_search)
         self.entry_list.labelClicked.connect(self.search_edit.setText)
-        self.entry_list.itemClicked.connect(self._send_entry)
+        self.entry_list.clicked.connect(self._send_entry)
         header = QHBoxLayout()
         self.scope_label = _ScopeLabel()
         self.scope_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -142,23 +143,12 @@ class QuickSelectPopup(QWidget):
         splitter.setSizes([140, 280])
         main_layout.addWidget(splitter)
 
-    def _load_data(self):
+    def refresh_data(self, *, keep_group=False):
+        selected = self._current_group() if keep_group else None
         self.refresh_shortcuts()
-        self.group_list.blockSignals(True)
-        self.group_list.clear()
-        for g in self.parent_app.group_order:
-            if g in self.parent_app.data and self.parent_app.data[g]:
-                count = len(self.parent_app.data[g])
-                item = QListWidgetItem(format_group_display(g, count))
-                item.setData(Qt.ItemDataRole.UserRole, g)
-                item.setToolTip(g)
-                self.group_list.addItem(item)
-        self.group_list.blockSignals(False)
-
-        if self.group_list.count() > 0:
-            self.group_list.setCurrentRow(0)
-        else:
-            self._refresh_entries()
+        populate_groups(self.group_list, self.parent_app.data, self.parent_app.group_order,
+                        Qt.ItemDataRole.UserRole, selected, skip_empty=True)
+        self._on_group_changed()
 
     def _current_group(self):
         item = self.group_list.currentItem()
@@ -170,8 +160,6 @@ class QuickSelectPopup(QWidget):
         self._refresh_entries(self.search_edit.text().strip().lower())
 
     def _refresh_entries(self, filter_text=''):
-        self.entry_list.blockSignals(True)
-        self.entry_list.clear()
         favorites_only = bool(getattr(self, 'favorite_btn', None) and self.favorite_btn.isChecked())
         if filter_text or favorites_only:
             groups = self.parent_app.group_order
@@ -184,17 +172,18 @@ class QuickSelectPopup(QWidget):
         else:
             scope = '全部分组 · 搜索结果' if filter_text else (self._current_group() or '全部分组')
         self.scope_label.set_scope(scope)
+        if query_entries(self.entry_list, self.parent_app.data, groups, filter_text, favorites_only,
+                         lambda rows: self._show_entries(rows, filter_text, favorites_only)):
+            self.entry_list.hide()
+            self.empty_label.setText('正在搜索…')
+            self.empty_label.show()
+
+    def _show_entries(self, matches, filter_text, favorites_only):
         show_group = bool(filter_text or favorites_only)
         terms = split_search_terms(filter_text)
-        matches = iter_matching_entries(self.parent_app.data, groups, filter_text,
-                                        favorites_only=favorites_only)
-        for row, match in enumerate(matches):
-            self.entry_list.addItem(make_entry_list_item(
-                match, terms, MENU_PREVIEW_LENGTH,
-                group_role=self.ENTRY_GROUP_ROLE, show_group=show_group, row=row,
-            ))
+        self.entry_list.set_matches(matches, terms, MENU_PREVIEW_LENGTH, group_role=self.ENTRY_GROUP_ROLE,
+                                    show_group=show_group, numbered=True)
         self.entry_list.setCurrentRow(0)
-        self.entry_list.blockSignals(False)
         empty = self.entry_list.count() == 0
         self.empty_label.setText(
             '暂无置顶或常用话术' if favorites_only and not filter_text else
@@ -278,6 +267,11 @@ class QuickSelectPopup(QWidget):
             ),
         )
 
+    def hideEvent(self, event):
+        self._search_delay.stop()
+        self.entry_list.search_task.stop()
+        super().hideEvent(event)
+
     def show_at_cursor(self):
         try:
             import win32gui
@@ -300,7 +294,10 @@ class QuickSelectPopup(QWidget):
         else:
             self.move(cursor)
         self._composing = False
-        self.search_edit.clear()
-        self._load_data()
+        self._search_delay.stop()
+        self.entry_list.setEnabled(True)
+        with QSignalBlocker(self.search_edit):
+            self.search_edit.clear()
+        self.refresh_data()
         self.search_edit.setFocus()
         self.show()

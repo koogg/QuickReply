@@ -16,7 +16,7 @@ from config import (
     MEDIA_BASE_DIR, TRASH_DIR,
 )
 from services.archive_service import (
-    collect_media, empty_trash_dir, export_backup_zip, import_backup_zip,
+    empty_trash_dir, prepare_backup_zip, write_backup_zip, import_backup_zip,
     inspect_backup_zip, list_backup_files, list_trash_files,
     restore_trash_file, trash_backup_file,
 )
@@ -27,7 +27,7 @@ from services.import_service import (
 )
 from services.data_store import (
     DataValidationError,
-    atomic_write_json, build_document, load_json_document,
+    atomic_write_json, load_json_document, prepare_document,
     rotate_backups,
 )
 from services.media_paths import MEDIA_SUBDIRECTORIES, resolve_media_path
@@ -108,9 +108,6 @@ class DataManagerMixin:
                         )
                     else:
                         self.settings = protected
-        for entries in self.data.values():
-            for entry in entries:
-                entry.pop('_pinyin', None)
         self.refresh_group_list()
 
     @staticmethod
@@ -133,7 +130,7 @@ class DataManagerMixin:
 
         try:
             protected = protect_settings(settings)
-            document = build_document(data, group_order, protected)
+            document = prepare_document(data, group_order, protected)
             atomic_write_json(DATA_FILE, document)
             if getattr(self, '_usage_dirty', False):
                 self._usage_timer.stop()
@@ -226,7 +223,7 @@ class DataManagerMixin:
 
     def _export_document(self, include_settings):
         settings = strip_credentials(self.settings) if include_settings else {}
-        return build_document(self.data, self.group_order, settings)
+        return prepare_document(self.data, self.group_order, settings)
 
     def export_data(self, *, include_settings=False):
         path, _ = QFileDialog.getSaveFileName(
@@ -272,8 +269,7 @@ class DataManagerMixin:
     def _refresh_import(self, old_settings):
         if hasattr(self, "search_warmup"):
             self.search_warmup.rebuild()
-        self.refresh_group_list()
-        self.refresh_entry_list()
+        self.refresh_group_list()  # 选中分组后会同步刷新话术
         if self.settings != old_settings and hasattr(self, 'apply_settings'):
             self.apply_settings(old_settings, self.settings)
 
@@ -333,15 +329,16 @@ class DataManagerMixin:
             return
         try:
             document = self._export_document(include_settings)
-            _, missing = run_archive(self, '正在核对附件…', lambda: collect_media(document['data'], MEDIA_BASE_DIR))
+            plan = run_archive(self, '正在核对附件…', lambda: prepare_backup_zip(document, MEDIA_BASE_DIR))
+            missing = plan.missing
             if missing and QMessageBox.question(
                 self, '附件不完整', f'缺少 {len(missing)} 个附件：\n' + '\n'.join(missing[:20]) +
                 '\n是否继续导出不完整的 ZIP？', QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             ) != QMessageBox.StandardButton.Yes:
                 return
-            media_count = run_archive(self, '正在打包附件…', lambda: export_backup_zip(
-                path, document, MEDIA_BASE_DIR, allow_missing=bool(missing)))
+            media_count = run_archive(self, '正在打包附件…', lambda: write_backup_zip(
+                path, plan, allow_missing=bool(missing)))
 
             scope = '话术和设置' if include_settings else '话术'
             QMessageBox.information(
@@ -374,7 +371,7 @@ class DataManagerMixin:
                 merged, groups, incoming, _, copied = run_archive(
                     self, '正在解压并核对附件…', lambda: import_backup_zip(
                         path, data, order, MEDIA_BASE_DIR, conflict_strategy,
-                        rollback=rollback, expected=doc,
+                        rollback=rollback, expected=doc, detached=True,
                     ),
                 )
                 settings = merge_imported_settings(old, incoming) if include_settings else old

@@ -1,19 +1,25 @@
+from collections import OrderedDict
 from html import escape
 
-from PyQt6.QtCore import Qt, QSize, QRect, pyqtSignal
+from PyQt6.QtCore import QAbstractListModel, QModelIndex, QItemSelectionModel, Qt, QSize, QRect, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PyQt6.QtWidgets import QListView, QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
-from widgets.theme import current_theme_colors
-from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QStyle, QStyledItemDelegate, QStyleOptionViewItem
-from services.search_service import get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview
+from services.search_service import (
+    extract_preview, get_entry_preview, make_entry_label, search_match_excerpt, truncate_preview,
+)
+from widgets.search_input import SearchTask
+from widgets.theme import badge_text_color, current_theme_colors
 
 
-def make_entry_list_item(match, terms, preview_length, *, group_role, show_group,
-                         row=None, show_usage=False, tag_badges=False):
-    group, index, entry, plain = match
+def _display_roles(match, terms, preview_length, *, show_group, row,
+                   numbered=False, show_usage=False, tag_badges=False):
+    group, _, entry, plain = match
+    if plain is None:
+        plain = extract_preview(entry.get('html_content', ''))
     preview = get_entry_preview(entry, preview_length, plain=plain)
     tags = entry.get('tags', [])
-    item = QListWidgetItem(make_entry_label(preview, group, tags, show_group=show_group))
+    roles = {Qt.ItemDataRole.DisplayRole: make_entry_label(preview, group, tags, show_group=show_group)}
     details = [group] if show_group else []
     color = entry.get('color', '')
     title = entry.get('title', '').strip()
@@ -23,8 +29,8 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
         label = next((tag for tag in tags if _find_highlight_spans(tag, terms)), tags[0]) if tags else title
         suffix = f' +{len(tags) - 1}' if len(tags) > 1 else ''
         body = plain if preview_length is None else truncate_preview(plain, preview_length)
-        item.setData(EntryDelegate.MARK_LABEL, (label, suffix))
-        item.setData(EntryDelegate.BODY_PREVIEW, body)
+        roles[EntryDelegate.MARK_LABEL] = (label, suffix)
+        roles[EntryDelegate.BODY_PREVIEW] = body
         visible_preview = f'{label} {body}'
         if tags and title:
             details.insert(0, preview)
@@ -32,7 +38,7 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
     excerpt = search_match_excerpt(plain, visible_preview, terms)
     if not marked:
         if tag_badges and tags and not excerpt:
-            item.setData(EntryDelegate.TAGS, tags)
+            roles[EntryDelegate.TAGS] = tags
         elif not tag_badges:
             details.extend(f'#{tag}' for tag in tags)
     if show_usage:
@@ -41,20 +47,14 @@ def make_entry_list_item(match, terms, preview_length, *, group_role, show_group
             details.append(f'已用{count}次')
     if excerpt:
         details.insert(0, excerpt)
-    item.setData(Qt.ItemDataRole.UserRole, index)
-    item.setData(group_role, group)
-    item.setData(EntryDelegate.PREVIEW, preview)
-    item.setData(EntryDelegate.DETAILS, '  '.join(details))
-    item.setData(EntryDelegate.COLOR, color)
-    item.setData(EntryDelegate.PINNED, bool(entry.get('pinned', False)))
-    item.setData(EntryDelegate.HIGHLIGHT_TERMS, terms)
-    if row is not None and row < 9:
-        item.setData(EntryDelegate.INDEX_PREFIX, f'{row + 1}. ')
-    if (tag_badges or marked) and tags:
-        item.setToolTip('<br>'.join(escape(part) for part in (title, '、'.join(tags), plain) if part))
-    else:
-        item.setToolTip(entry.get('html_content', ''))
-    return item
+    roles[EntryDelegate.PREVIEW] = preview
+    roles[EntryDelegate.DETAILS] = '  '.join(details)
+    roles[EntryDelegate.COLOR] = color
+    roles[EntryDelegate.PINNED] = bool(entry.get('pinned', False))
+    roles[EntryDelegate.HIGHLIGHT_TERMS] = terms
+    if numbered and row < 9:
+        roles[EntryDelegate.INDEX_PREFIX] = f'{row + 1}. '
+    return roles
 
 
 def _find_highlight_spans(text, terms):
@@ -146,9 +146,6 @@ class EntryDelegate(QStyledItemDelegate):
 
     @staticmethod
     def _draw_mark_badge(painter, badge, font, text, suffix, color, terms):
-        channels = (color.redF(), color.greenF(), color.blueF())
-        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
-        luminance = sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -157,7 +154,7 @@ class EntryDelegate(QStyledItemDelegate):
         badge_font = QFont(font)
         badge_font.setUnderline(bool(_find_highlight_spans(text, terms)))
         painter.setFont(badge_font)
-        painter.setPen(QColor('#000000' if luminance > 0.179 else '#ffffff'))
+        painter.setPen(QColor(badge_text_color(color.name())))
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text + suffix)
         painter.restore()
 
@@ -181,28 +178,38 @@ class EntryDelegate(QStyledItemDelegate):
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
         line.setLeft(badge.right() + 5)
 
-    def __init__(self, parent, *, numbered=False, trailing_width=0, fit_width=False):
+    def __init__(self, parent, *, numbered=False, trailing_width=0):
         super().__init__(parent)
+        self._metrics = None
         self.numbered = numbered
         self.trailing_width = trailing_width
-        self.fit_width = fit_width
 
     def sizeHint(self, option, index):
-        lines = 2 if index.data(self.DETAILS) or index.data(self.TAGS) else 1
-        width = 0 if self.fit_width else super().sizeHint(option, index).width()
-        return QSize(width, option.fontMetrics.height() * lines + 10)
+        model = index.model()
+        entry = model.matches[index.row()][2]
+        tags = entry.get('tags')
+        marked = tags and QColor.isValidColorName(entry.get('color', ''))
+        details = (model.options['show_group'] or
+                   (tags and (not marked or entry.get('title', '').strip())) or
+                   (model.options.get('show_usage') and entry.get('use_count', 0)))
+        lines = 2 if details else 1
+        return QSize(0, option.fontMetrics.height() * lines + 10)
 
     def _first_line(self, area, metrics, index):
         line = QRect(area)
         if index.data(self.DETAILS) or index.data(self.TAGS):
             line.setHeight(metrics.height() + (2 if index.data(self.MARK_LABEL) else 0))
         prefix_rect, pin_rect = QRect(), QRect()
+        if self._metrics != metrics:
+            self._metrics = QFontMetrics(metrics)
+            self._pin_width = metrics.horizontalAdvance(' ★')
+            self._prefix_width = max(metrics.horizontalAdvance(f'{n}. ') for n in range(1, 10))
         if self.numbered:
-            width = max(metrics.horizontalAdvance(f'{n}. ') for n in range(1, 10))
+            width = self._prefix_width
             prefix_rect = QRect(line.left(), line.top(), width, line.height())
             line.setLeft(line.left() + width)
         if index.data(self.PINNED):
-            width = metrics.horizontalAdvance(' ★')
+            width = self._pin_width
             pin_rect = QRect(line.right() - width + 1, line.top(), width, line.height())
             line.setRight(pin_rect.left() - 1)
         return line, prefix_rect, pin_rect
@@ -230,6 +237,9 @@ class EntryDelegate(QStyledItemDelegate):
         if not mark_label and color_hex and QColor.isValidColorName(color_hex):
             bar_rect = QRect(option.rect.left() + 2, option.rect.top() + 3, 3, max(6, option.rect.height() - 6))
             painter.fillRect(bar_rect, QColor(color_hex))
+        elif selected:
+            painter.fillRect(QRect(option.rect.left() + 2, option.rect.top() + 4,
+                                   3, max(6, option.rect.height() - 8)), QColor(colors['ACCENT']))
 
         area = option.rect.adjusted(10, 4, -8 - self.trailing_width, -4)
         flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
@@ -241,7 +251,7 @@ class EntryDelegate(QStyledItemDelegate):
         prefix = index.data(self.INDEX_PREFIX) or ''
         if self.numbered:
             painter.setFont(option.font)
-            painter.setPen(QColor(colors['MUTED']))
+            painter.setPen(QColor(colors['ACCENT'] if selected else colors['MUTED']))
             painter.drawText(prefix_rect, flags, prefix)
 
         preview = index.data(self.PREVIEW) or ''
@@ -275,11 +285,115 @@ class EntryDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class EntryListWidget(QListWidget):
+class EntryListModel(QAbstractListModel):
+    """完整保存结果顺序，只缓存近期访问行的展示字段。"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.matches = []
+        self._rows = OrderedDict()
+        self.options = {}
+        self.group_role = None
+
+    def reset_matches(self, matches, options):
+        self.beginResetModel()
+        self.matches = matches
+        self.group_role = options.pop('group_role', None)
+        self.options = options
+        self._rows.clear()
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.matches)
+
+    ROW_FLAGS = Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsDragEnabled
+
+    def flags(self, index):
+        return self.ROW_FLAGS if index.isValid() else Qt.ItemFlag.NoItemFlags
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        row = index.row()
+        if not 0 <= row < len(self.matches):
+            return None
+        group, position, entry, plain = self.matches[row]
+        if role == Qt.ItemDataRole.UserRole:
+            return position
+        if role == self.group_role:
+            return group
+        if role == Qt.ItemDataRole.ToolTipRole:
+            tags = entry.get('tags', [])
+            html = entry.get('html_content', '')
+            if tags and (self.options.get('tag_badges') or QColor.isValidColorName(entry.get('color', ''))):
+                parts = (entry.get('title', '').strip(), '、'.join(tags),
+                         extract_preview(html) if plain is None else plain)
+                return '<br>'.join(escape(part) for part in parts if part)
+            return html
+        if role != Qt.ItemDataRole.DisplayRole and role < Qt.ItemDataRole.UserRole:
+            return None
+        if row in self._rows:
+            self._rows.move_to_end(row)
+        else:
+            self._rows[row] = _display_roles(self.matches[row], row=row, **self.options)
+            if len(self._rows) > 256:
+                self._rows.popitem(last=False)
+        return self._rows[row].get(role)
+
+
+class EntryIndex(QModelIndex):
+    """供列表操作使用的行引用，不创建或持有控件。"""
+
+    def text(self):
+        return self.data(Qt.ItemDataRole.DisplayRole)
+
+    def toolTip(self):
+        return self.data(Qt.ItemDataRole.ToolTipRole)
+
+    def setSelected(self, selected):
+        flag = QItemSelectionModel.SelectionFlag
+        self.model().parent().selectionModel().select(self, flag.Select if selected else flag.Deselect)
+
+
+class EntryListWidget(QListView):
     """让标签点击与普通话术点击走不同操作。"""
 
     labelClicked = pyqtSignal(str)
     _pressed_label = ''
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setModel(EntryListModel(self))
+        self.search_task = SearchTask(self)
+
+    def set_matches(self, matches, terms, preview_length, **options):
+        rows = matches if isinstance(matches, list) else list(matches)
+        self.setUniformItemSizes(bool(options['show_group']))
+        self.model().reset_matches(rows, dict(terms=terms, preview_length=preview_length, **options))
+
+    def clear(self):
+        self.search_task.stop()
+        self.model().reset_matches([], {})
+
+    def count(self):
+        return self.model().rowCount()
+
+    def item(self, row):
+        return EntryIndex(self.model().index(row, 0)) if 0 <= row < self.count() else None
+
+    def currentRow(self):
+        return self.currentIndex().row()
+
+    def currentItem(self):
+        return self.item(self.currentRow())
+
+    def setCurrentRow(self, row):
+        self.setCurrentIndex(self.model().index(row, 0))
+
+    def selectedItems(self):
+        return self.selectedIndexes()
+
+    def visualItemRect(self, index):
+        return self.visualRect(index)
 
     def _label_at(self, point):
         index = self.indexAt(point)

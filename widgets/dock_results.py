@@ -6,11 +6,11 @@ from config import MENU_PREVIEW_LENGTH
 from services.search_service import (
     get_entry_preview, iter_matching_entries, make_entry_label, split_search_terms,
 )
-from widgets.entry_delegate import make_entry_list_item
 
 
 class DockResultsMixin:
     def on_search_text_changed(self, text):
+        self.result_list.search_task.stop()
         self.pending_search_text = text.strip().lower()
         self.search_timer.stop()
         if not self.isVisible():
@@ -25,7 +25,7 @@ class DockResultsMixin:
             self._hide_result_send_button()
             self.result_list.setEnabled(False)
         elif self.results_menu:
-            self.results_menu.close()
+            self._close_results_menu()
         self.search_timer.start(150)
 
     def _do_search(self):
@@ -53,19 +53,27 @@ class DockResultsMixin:
         self.result_list.setEnabled(True)
         group_filter = self.group_combo.currentData() if hasattr(self, 'group_combo') else ''
         limit = 200 if (group_filter and not self.pending_search_text) else 50
-        results = self._collect_results(limit, group_filter=group_filter)
+        if self.parent_app and self.result_list.search_task.search(
+                self.parent_app.data, self.parent_app.group_order, self.pending_search_text,
+                lambda rows: self._show_list_results(rows, group_filter),
+                favorites_only=group_filter == '__favorites__', limit=limit):
+            self._hide_result_send_button()
+            self.result_list.model().reset_matches([], {})
+            self.empty_label.setText('正在搜索…')
+            self.empty_label.show()
+            self.result_list.hide()
+            self.result_hint.hide()
+            return
+        self._show_list_results(self._collect_results(limit, group_filter=group_filter), group_filter)
+
+    def _show_list_results(self, results, group_filter):
         terms = split_search_terms(self.pending_search_text)
         show_group = bool(self.pending_search_text or not group_filter or group_filter == '__favorites__')
         self._hide_result_send_button()
-        self.result_list.blockSignals(True)
-        self.result_list.clear()
-        for row, match in enumerate(results):
-            self.result_list.addItem(make_entry_list_item(
-                match, terms, MENU_PREVIEW_LENGTH,
-                group_role=Qt.ItemDataRole.UserRole + 1, show_group=show_group, row=row, tag_badges=True,
-            ))
+        self.result_list.set_matches(results, terms, MENU_PREVIEW_LENGTH,
+                                     group_role=Qt.ItemDataRole.UserRole + 1, show_group=show_group,
+                                     numbered=True, tag_badges=True)
         self.result_list.setCurrentRow(0)
-        self.result_list.blockSignals(False)
         self.scope_label.setText('常用话术搜索' if group_filter == '__favorites__' else '全部分组搜索')
         self.scope_label.setVisible(bool(self.pending_search_text))
         if self.pending_search_text:
@@ -87,8 +95,8 @@ class DockResultsMixin:
     def _show_result_send_button(self, pos):
         if not self.result_list.isEnabled():
             return
-        item = self.result_list.itemAt(pos)
-        if item is None:
+        item = self.result_list.indexAt(pos)
+        if not item.isValid():
             self._hide_result_send_button()
             return
         row = self.result_list.visualItemRect(item)
@@ -117,7 +125,14 @@ class DockResultsMixin:
             self.results_menu = None
 
     def _show_menu_results(self):
-        results = self._collect_results(15)
+        if self.parent_app and self.result_list.search_task.search(
+                self.parent_app.data, self.parent_app.group_order, self.pending_search_text,
+                self._open_menu_results, limit=15):
+            self._close_results_menu()
+            return
+        self._open_menu_results(self._collect_results(15))
+
+    def _open_menu_results(self, results):
         self._close_results_menu()
         self.results_menu = QMenu(self)
         for group, index, entry, plain in results:

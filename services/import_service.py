@@ -42,7 +42,7 @@ def restore_settings(current, incoming):
 
 
 def merge_imported_groups(existing_data, existing_order, imported_data,
-                          imported_order, conflict_strategy=None):
+                          imported_order, conflict_strategy=None, *, detached=False):
     """合并导入分组，返回新的 data、group_order 和同名分组列表。"""
     conflicts = [name for name in imported_data if name in existing_data]
     if conflicts and conflict_strategy not in {
@@ -50,7 +50,8 @@ def merge_imported_groups(existing_data, existing_order, imported_data,
     }:
         raise ValueError('存在同名分组时必须指定替换或追加策略')
 
-    merged_data = deepcopy(existing_data)
+    # ZIP 工作线程已持有独立快照。追加时仍创建新列表，避免改变快照。
+    merged_data = dict(existing_data) if detached else deepcopy(existing_data)
     merged_order = list(existing_order)
     ordered_imports = []
     seen = set()

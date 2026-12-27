@@ -114,20 +114,25 @@ class ShortcutBar(QScrollArea):
 
     def refresh(self, data, groups):
         shortcuts = ordered_shortcuts(data, groups)
-        while self.row.count() > 1:
-            button = self.row.takeAt(0).widget()
+        while self.row.count() - 1 > len(shortcuts):
+            button = self.row.takeAt(self.row.count() - 2).widget()
             button.hide()
             button.deleteLater()
-        for group, index, entry in shortcuts:
+        for slot, (group, index, entry) in enumerate(shortcuts):
             title = get_entry_preview(entry, 60) or '未命名话术'
-            label = truncate_preview(title, 9)
-            button = QPushButton(label.replace('&', '&&'))
-            button.setObjectName('shortcutButton')
+            if slot == self.row.count() - 1:
+                button = QPushButton()
+                button.setObjectName('shortcutButton')
+                button.clicked.connect(lambda _, btn=button: self._send_entry(*btn.position))
+                self.row.insertWidget(slot, button)
+                button.show()
+            else:
+                button = self.row.itemAt(slot).widget()
+            button.position = (group, index)
+            if button.accessibleName() != title:
+                button.setText(truncate_preview(title, 9).replace('&', '&&'))
+                button.setAccessibleName(title)
             button.setToolTip(f'{escape(group)}<br>{escape(title)}')
-            button.setAccessibleName(title)
-            button.clicked.connect(lambda _, g=group, i=index: self._send_entry(g, i))
-            self.row.insertWidget(self.row.count() - 1, button)
-            button.show()
         self._fit_height()
         self.setVisible(bool(shortcuts))
 

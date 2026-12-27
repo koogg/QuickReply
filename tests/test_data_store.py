@@ -519,7 +519,7 @@ def test_import_different_group_succeeds_without_conflict_prompt(
         'trigger_type': 'double_press',
         'custom_setting': '保留',
     }
-    assert manager.refreshed == ['groups', 'entries']
+    assert manager.refreshed == ['groups']
     assert '已新增 1 个分组' in messages[0][2]
 
 
@@ -625,3 +625,15 @@ def test_delete_history_dialog_requires_confirmation_and_updates_the_list(qapp, 
     window = Manager()
     window.open_backup_restore_dialog()
     window.deleteLater()
+
+
+def test_json_write_stream_fallback_matches_small_document(tmp_path, monkeypatch):
+    from services import data_store
+    doc = build_document({'组': [{'html_content': '测试'}]}, ['组'], {})
+    assert data_store._large_document({'组': [{'html_content': 'x' * (8 * 1024 * 1024)}]})
+    target = tmp_path / 'copy.json'
+    atomic_write_json(target, doc)
+    expected = target.read_bytes()
+    monkeypatch.setattr(data_store, '_large_document', lambda data: True)
+    atomic_write_json(target, doc)
+    assert target.read_bytes() == expected

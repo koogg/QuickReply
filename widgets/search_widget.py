@@ -141,7 +141,6 @@ class FloatingSearchWidget(QWidget, DockTrackerMixin, DockGeometryMixin, DockRes
         self.empty_label.hide()
         self.main_layout.addWidget(self.empty_label, 1)
         self.result_list = EntryListWidget(self)
-        self.result_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.result_list.setResizeMode(EntryListWidget.ResizeMode.Adjust)
         self.result_list.setAccessibleDescription('点击话术填入输入框，Ctrl+Enter 直接发送')
         self._result_viewport = self.result_list.viewport()
@@ -156,9 +155,9 @@ class FloatingSearchWidget(QWidget, DockTrackerMixin, DockGeometryMixin, DockRes
         self._hovered_result = None
         self.direct_send_button.clicked.connect(self._send_hovered_result)
         self.result_list.setItemDelegate(EntryDelegate(
-            self.result_list, numbered=True, trailing_width=button_width, fit_width=True,
+            self.result_list, numbered=True, trailing_width=button_width,
         ))
-        self.result_list.itemClicked.connect(self._send_item)
+        self.result_list.clicked.connect(self._send_item)
         self.result_list.labelClicked.connect(self.search_edit.setText)
         self._result_viewport.setMouseTracking(True)
         self._result_viewport.installEventFilter(self)
@@ -176,6 +175,7 @@ class FloatingSearchWidget(QWidget, DockTrackerMixin, DockGeometryMixin, DockRes
             if orientation == '右侧':
                 self._apply_right_size()
             return
+        self.result_list.search_task.stop()
         self._orientation = orientation
         self._rebuild_layout()
 
@@ -252,6 +252,8 @@ class FloatingSearchWidget(QWidget, DockTrackerMixin, DockGeometryMixin, DockRes
     def showEvent(self, event):
         super().showEvent(event)
         if self._standby_hidden:
+            if self._orientation == '右侧' and self.pending_search_text:
+                self._refresh_result_list()
             return
         settings = self.parent_app.settings if self.parent_app else {}
         pos = settings.get('dock_position', SETTINGS_DOCK_POSITION_DEFAULT)
@@ -282,6 +284,7 @@ class FloatingSearchWidget(QWidget, DockTrackerMixin, DockGeometryMixin, DockRes
     def hideEvent(self, event):
         super().hideEvent(event)
         self._foreground_target = None
+        self.result_list.search_task.stop()
         if self._move_offset is not None:
             self._move_offset = None
             self.move_handle.setCursor(Qt.CursorShape.OpenHandCursor)
